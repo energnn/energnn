@@ -15,9 +15,16 @@ from .normalizer import Normalizer
 
 
 class HyperEdgeSetCenterReduceNormalizer(nnx.Module):
-    """
-    HyperEdgeSetCenterReduceNormalizer normalizes HyperEdgeSet data using a feature-wise mean and variance
-    calculation while supporting running averages and bias correction.
+    r"""
+    HyperEdgeSetCenterReduceNormalizer normalizes HyperEdgeSet data using a feature-wise running mean and variance.
+
+    .. math::
+        x' = \frac{x - \mu}{\sqrt{\sigma^2} + \epsilon}
+
+    The first update sets :math:`\mu` and :math:`\sigma^2` to the empirical mean and variance of the batch.
+    Each later update, until `update_limit` is reached, applies an exponential moving average with decay rate
+    `beta_1` (mean) or `beta_2` (variance). Since the averages start from the first batch instead of zero,
+    no bias correction is applied. Before the first update, :math:`\mu = 0` and :math:`\sigma^2 = 1`.
     """
 
     def __init__(
