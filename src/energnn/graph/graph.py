@@ -213,6 +213,65 @@ class Graph(dict):
         np.savez_compressed(arrays_path, **arrays)
         path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
 
+    @classmethod
+    def from_file(cls, file_path: str | Path, backend: Backend | None = None) -> Graph:
+        path = Path(file_path).with_suffix(".json")
+        arrays_path = path.with_suffix(".npz")
+        backend = backend or NumpyBackend()
+
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+
+        if metadata.get("version") != 1:
+            raise ValueError("Unsupported graph file version.")
+
+        def get(arrays, key, preserve_dtype=False, scalar_int=False):
+            if key is None:
+                return None
+            value = arrays[key]
+            if scalar_int and value.ndim == 0:
+                return int(value)
+            return backend.from_numpy(
+                value,
+                dtype=PRESERVE_DTYPE if preserve_dtype else None,
+            )
+
+        def get_dict(arrays, values, **kwargs):
+            return {k: get(arrays, v, **kwargs) for k, v in values.items()}
+
+        def get_shape(arrays, shape):
+            return GraphShape(
+                backend=backend,
+                hyper_edge_sets=get_dict(
+                    arrays, shape["hyper_edge_sets"], preserve_dtype=True
+                ),
+                addresses=get(arrays, shape["addresses"], preserve_dtype=True),
+            )
+
+        with np.load(arrays_path, allow_pickle=False) as arrays:
+            hyper_edge_sets = {
+                name: HyperEdgeSet(
+                    backend=backend,
+                    port_dict=get_dict(arrays, hes["port_dict"], preserve_dtype=True),
+                    feature_array=get(arrays, hes["feature_array"]),
+                    feature_names=get_dict(
+                        arrays, hes["feature_names"],
+                        preserve_dtype=True, scalar_int=True,
+                    ),
+                    non_fictitious=get(arrays, hes["non_fictitious"]),
+                )
+                for name, hes in metadata["hyper_edge_sets"].items()
+            }
+
+            return cls(
+                backend=backend,
+                hyper_edge_sets=hyper_edge_sets,
+                true_shape=get_shape(arrays, metadata["true_shape"]),
+                current_shape=get_shape(arrays, metadata["current_shape"]),
+                non_fictitious_addresses=get(
+                    arrays, metadata["non_fictitious_addresses"]
+                ),
+            )
+
     # ------------------------------------------------------------------
     # Pickle
     # ------------------------------------------------------------------
