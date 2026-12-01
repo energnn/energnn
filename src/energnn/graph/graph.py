@@ -168,6 +168,52 @@ class Graph(dict):
         return self.to_backend(NumpyBackend())
 
     # ------------------------------------------------------------------
+    # JSON and NPZ serialization
+    # ------------------------------------------------------------------
+
+    def to_file(self, file_path: str | Path) -> None:
+        path = Path(file_path).with_suffix(".json")
+        arrays_path = path.with_suffix(".npz")
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        arrays = {}
+
+        def put(value):
+            if value is None:
+                return None
+            key = f"a{len(arrays)}"
+            arrays[key] = np.asarray(value)
+            return key
+
+        def put_dict(values):
+            return {k: put(v) for k, v in values.items()}
+
+        def put_shape(shape):
+            return {
+                "hyper_edge_sets": put_dict(shape.hyper_edge_sets),
+                "addresses": put(shape.addresses),
+            }
+
+        metadata = {
+            "version": 1,
+            "hyper_edge_sets": {
+                name: {
+                    "port_dict": put_dict(hes.port_dict),
+                    "feature_array": put(hes.feature_array),
+                    "feature_names": put_dict(hes.feature_names),
+                    "non_fictitious": put(hes.non_fictitious),
+                }
+                for name, hes in self.hyper_edge_sets.items()
+            },
+            "true_shape": put_shape(self.true_shape),
+            "current_shape": put_shape(self.current_shape),
+            "non_fictitious_addresses": put(self.non_fictitious_addresses),
+        }
+
+        np.savez_compressed(arrays_path, **arrays)
+        path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+    # ------------------------------------------------------------------
     # Pickle
     # ------------------------------------------------------------------
 
