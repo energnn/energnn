@@ -48,13 +48,15 @@ Running the notebook
 ====================
 
 The use case needs ``pypowsybl.sensitivity.run_adjoint``, available from pypowsybl 1.17.0, and the notebook also uses
-pandapower and the two converter packages, which are installed from their repositories:
+pandapower and the two converter packages, which are installed from their repositories. EnerGNN is installed at the
+commit the notebook was last run with, as it uses features that are not released yet:
 
 .. code-block:: bash
 
     # from the root of the repository
     uv venv .venv-webinar
-    uv pip install --python .venv-webinar/bin/python -e ".[viz]" ipykernel nbconvert pandapower "pypowsybl>=1.17.0" \
+    uv pip install --python .venv-webinar/bin/python ipykernel nbconvert pandapower "pypowsybl>=1.17.0" \
+        "energnn[viz] @ git+https://github.com/energnn/energnn@735f056b4c4842ec8b85075cef76d7cacd216e97" \
         "pypowsybl-to-energnn @ git+https://github.com/energnn/pypowsybl-to-energnn" \
         "pandapower-to-energnn @ git+https://github.com/energnn/pandapower-to-energnn"
 
