@@ -249,6 +249,29 @@ def test_save_load_checkpoint(tmp_path):
     assert trainer.train_step == 42
 
 
+@pytest.mark.parametrize("optim_mode, best_step", [("minimize", 2), ("maximize", 3)])
+def test_load_best_checkpoint(tmp_path, optim_mode, best_step):
+    from orbax.checkpoint import CheckpointManager, CheckpointManagerOptions
+
+    from energnn.trainer.trainer import _setup_ckpt_mngr
+
+    loader = LinearSystemProblemLoader()
+    model = create_tiny_model(loader.context_structure)
+    trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-3))
+
+    checkpoint_manager = CheckpointManager(tmp_path / "ckpt", options=CheckpointManagerOptions(max_to_keep=10))
+    _setup_ckpt_mngr(checkpoint_manager, optim_mode=optim_mode)
+    for step, score in [(1, 0.5), (2, 0.1), (3, 0.9), (4, 0.3)]:
+        trainer.train_step = step
+        trainer.save_checkpoint(checkpoint_manager=checkpoint_manager, score=score)
+    checkpoint_manager.wait_until_finished()
+
+    assert checkpoint_manager.best_step() == best_step
+
+    trainer.load_checkpoint(checkpoint_manager=checkpoint_manager, best=True)
+    assert trainer.train_step == best_step
+
+
 def test_train_loop_basic():
     # Small loaders
     train_loader = LinearSystemProblemLoader(dataset_size=4, batch_size=2)

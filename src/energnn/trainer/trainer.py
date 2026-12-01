@@ -369,7 +369,8 @@ class Trainer:
             "step": self.train_step,
             "score": score,
         }
-        checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data))
+        # The score is also passed as a metric: it is what the manager's `best_fn` reads to find the best step.
+        checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data), metrics={"score": float(score)})
 
     def load_checkpoint(self, checkpoint_manager: CheckpointManager, step: int | None = None, best: bool = False) -> None:
         """Loads a checkpoint from the checkpoint manager.
