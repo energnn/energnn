@@ -172,6 +172,7 @@ class Graph(dict):
     # ------------------------------------------------------------------
 
     def to_file(self, file_path: str | Path) -> None:
+        """Save the graph to JSON and NPZ files."""
         path = Path(file_path).with_suffix(".json")
         arrays_path = path.with_suffix(".npz")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +216,7 @@ class Graph(dict):
 
     @classmethod
     def from_file(cls, file_path: str | Path, backend: Backend | None = None) -> Graph:
+        """Load a graph from JSON and NPZ files."""
         path = Path(file_path).with_suffix(".json")
         arrays_path = path.with_suffix(".npz")
         backend = backend or NumpyBackend()
