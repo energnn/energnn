@@ -11,7 +11,8 @@ Recording
 
 .. raw:: html
 
-    <iframe src="https://www.youtube-nocookie.com/embed/g6Ub_gZYslQ?start=40" title="Recording of the EnerGNN webinar"
+    <iframe src="https://www.youtube-nocookie.com/embed/g6Ub_gZYslQ?start=40"
+            title="Recording of the EnerGNN webinar"
             style="width: 100%; aspect-ratio: 16 / 9; border: 0;" referrerpolicy="strict-origin-when-cross-origin"
             allowfullscreen loading="lazy"></iframe>
 
@@ -22,10 +23,11 @@ Slides
 
 .. raw:: html
 
-    <iframe src="energnn_webinar.pdf" title="Slides of the EnerGNN webinar"
+    <iframe src="https://energnn.github.io/presentations/2026-11-18-webinar/energnn_webinar.pdf"
+            title="Slides of the EnerGNN webinar"
             style="width: 100%; aspect-ratio: 16 / 10; border: 0;" loading="lazy"></iframe>
 
-`Download the slides <energnn_webinar.pdf>`_ (PDF).
+`Download the slides <https://energnn.github.io/presentations/2026-11-18-webinar/energnn_webinar.pdf>`_ (PDF).
 
 Notebook
 ========

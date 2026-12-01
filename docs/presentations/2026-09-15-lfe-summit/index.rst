@@ -11,7 +11,8 @@ Slides
 
 .. raw:: html
 
-    <iframe src="lfe_summit_eu26_energnn.pdf" title="Slides of the EnerGNN talk at the LF Energy Summit Europe 2026"
+    <iframe src="https://energnn.github.io/presentations/2026-09-15-lfe-summit/lfe_summit_eu26_energnn.pdf"
+            title="Slides of the EnerGNN talk at the LF Energy Summit Europe 2026"
             style="width: 100%; aspect-ratio: 16 / 10; border: 0;" loading="lazy"></iframe>
 
-`Download the slides <lfe_summit_eu26_energnn.pdf>`_ (PDF).
+`Download the slides <https://energnn.github.io/presentations/2026-09-15-lfe-summit/lfe_summit_eu26_energnn.pdf>`_ (PDF).
