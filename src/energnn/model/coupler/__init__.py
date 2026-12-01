@@ -13,6 +13,7 @@ from .message_passing import (
     MessagePassingFunction,
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
+    PerformerMessagePassingFunction,
     RecurrentCoupler,
 )
 
@@ -25,5 +26,6 @@ __all__ = [
     "LocalSumMessagePassingFunction",
     "MessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
+    "PerformerMessagePassingFunction",
     "RecurrentCoupler",
 ]

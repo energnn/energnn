@@ -764,6 +764,137 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
         return self.outer_activation(message * non_fictitious_mask), {}
 
 
+PerformerAggregation = Literal["mean", "sum"]
+
+
+class PerformerMessagePassingFunction(MessagePassingFunction):
+    r"""
+    Performer message function module for GNN message passing.
+
+    This module does not use the hyper-edges: a shared MLP produces, for each head, a query,
+    a key and a value from the coordinates of each address, and every address attends to all
+    the non-fictitious addresses of the graph. Each value is weighted by the dot product of its
+    key with the query of the receiving address, and the output is the mean of the weighted
+    values, concatenated across heads.
+
+    For each address :math:`a`, the output is defined as:
+
+    .. math::
+        \alpha^{i}_{a,a'} = \langle q^{i}_\theta(h_a), k^{i}_\theta(h_{a'}) \rangle, \qquad
+        \psi_\theta(h,x)_a = \sigma\!\left(
+            \bigoplus_{i=1}^{H}
+            \frac{1}{\vert \mathcal{A}_x \vert} \sum_{a' \in \mathcal{A}_x} \alpha^{i}_{a,a'}\,
+            \xi^{i}_\theta(h_{a'})
+        \right).
+
+    This can be rephrased as:
+
+    .. math::
+        \psi_\theta(h,x)_a = \sigma\!\left(
+            \bigoplus_{i=1}^{H}
+            \left( \frac{1}{\vert \mathcal{A}_x \vert} \sum_{a' \in \mathcal{A}_x}
+            \xi^{i}_\theta(h_{a'})\, k^{i}_\theta(h_{a'})^\top \right) q^{i}_\theta(h_a)
+        \right),
+
+    where :math:`q^{i}_\theta`, :math:`k^{i}_\theta` and :math:`\xi^{i}_\theta` are the query,
+    key and value heads of a shared MLP, :math:`\mathcal{A}_x` is the set of non-fictitious
+    addresses, :math:`H` is the number of heads, :math:`\bigoplus` is concatenation over heads
+    and :math:`\sigma` is an element-wise activation function. The matrix in parentheses is
+    computed once per head, so that the weights :math:`\alpha^{i}_{a,a'}` are never built and
+    the cost is linear in :math:`\vert \mathcal{A}_x \vert` instead of quadratic. This is the
+    dot-product mode of :class:`MultiHeadQKVMessagePassingFunction`, with keys and values computed
+    from the address coordinates instead of the hyper-edges and the sum over :math:`\mathcal{N}_x(a)`
+    replaced by a sum over :math:`\mathcal{A}_x`; ``aggregation="sum"`` drops the
+    :math:`1 / \vert \mathcal{A}_x \vert` factor. No feature map is applied to the queries and
+    keys, so the weights are unnormalized dot products; with a positive random feature map and
+    the matching denominator, this becomes the softmax approximation of Performers
+    (Choromanski et al. 2021).
+
+    :param in_array_size: Size of the input coordinate arrays.
+    :param hidden_sizes: Hidden sizes of the MLP.
+    :param aggregation: Aggregation over the addresses, one of ``"mean"`` or ``"sum"``.
+    :param n_heads: Number of attention heads; ``out_size`` and ``key_size`` must be divisible by it.
+    :param activation: Activation function for the MLP.
+    :param out_size: Output size per address, concatenated over heads, which is also the size of the values.
+    :param key_size: Size of the queries and keys, concatenated over heads; ``out_size`` if None.
+    :param use_bias: Whether to use bias in the MLP.
+    :param kernel_init: Kernel initializer for the MLP.
+    :param bias_init: Bias initializer for the MLP.
+    :param final_activation: Final activation function for the MLP.
+    :param outer_activation: Activation function :math:`\sigma` applied over the output.
+    :param eps: Numerical stability term in the mean denominator.
+    :param seed: Seed for RNG streams for weight initialization.
+    """
+
+    def __init__(
+        self,
+        in_array_size: int,
+        hidden_sizes: list[int],
+        aggregation: PerformerAggregation = "mean",
+        n_heads: int = 1,
+        activation: Activation = nnx.relu,
+        out_size: int = 1,
+        key_size: int | None = None,
+        use_bias: bool = True,
+        kernel_init: Initializer = initializers.lecun_normal(),
+        bias_init: Initializer = initializers.zeros_init(),
+        final_activation: Activation | None = None,
+        outer_activation: Activation = nnx.tanh,
+        eps: float = 1e-9,
+        seed: int | None = None,
+        rngs: nnx.Rngs | None = None,
+    ):
+        if aggregation not in get_args(PerformerAggregation):
+            raise ValueError(f"Unknown aggregation '{aggregation}'.")
+        if n_heads < 1:
+            raise ValueError(f"n_heads ({n_heads}) must be at least 1.")
+        if out_size % n_heads != 0:
+            raise ValueError(f"out_size ({out_size}) must be divisible by n_heads ({n_heads}).")
+        if key_size is None:
+            key_size = out_size
+        if key_size % n_heads != 0:
+            raise ValueError(f"key_size ({key_size}) must be divisible by n_heads ({n_heads}).")
+        self.aggregation = aggregation
+        self.n_heads = n_heads
+        self.out_size = out_size
+        self.key_size = key_size
+        self.outer_activation = outer_activation
+        self.eps = eps
+        # The MLP outputs the key_size query channels, the key_size key channels, then the out_size value channels.
+        self.mlp = _build_address_mlp(
+            in_array_size=in_array_size,
+            hidden_sizes=hidden_sizes,
+            out_size=2 * key_size + out_size,
+            rngs=_resolve_rngs(seed, rngs),
+            activation=activation,
+            use_bias=use_bias,
+            kernel_init=kernel_init,
+            bias_init=bias_init,
+            final_activation=final_activation,
+        )
+
+    def __call__(self, *, graph: Graph, coordinates: jax.Array, step_with_metrics: bool = False) -> tuple[jax.Array, dict]:
+        n_addresses = coordinates.shape[0]
+        key_head_size = self.key_size // self.n_heads
+        value_head_size = self.out_size // self.n_heads
+        non_fictitious_mask = jnp.expand_dims(graph.non_fictitious_addresses, -1)
+        mlp_output = self.mlp(coordinates * non_fictitious_mask)
+
+        # Explicit head sizes keep the reshapes defined on a graph without addresses.
+        query = mlp_output[:, : self.key_size].reshape(n_addresses, self.n_heads, key_head_size)
+        attention_key = mlp_output[:, self.key_size : 2 * self.key_size].reshape(n_addresses, self.n_heads, key_head_size)
+        value = mlp_output[:, 2 * self.key_size :].reshape(n_addresses, self.n_heads, value_head_size)
+
+        # Summing the products of values and keys before the product with the queries never builds the
+        # n_addresses x n_addresses weights.
+        value_key_sum = jnp.einsum("nhv,nhk->hvk", value * non_fictitious_mask[:, :, None], attention_key)
+        if self.aggregation == "mean":
+            # The 1 / |A_x| factor of the mean global aggregation.
+            value_key_sum = value_key_sum / (jnp.sum(non_fictitious_mask) + self.eps)
+        output = jnp.einsum("hvk,nhk->nhv", value_key_sum, query).reshape(n_addresses, self.out_size)
+        return self.outer_activation(output * non_fictitious_mask), {}
+
+
 class IdentityMessagePassingFunction(MessagePassingFunction):
     r"""
     Identity local message function module for GNN message passing.
