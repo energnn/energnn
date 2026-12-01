@@ -47,26 +47,24 @@ Two notebooks were showcased during the webinar:
 Running the notebook
 ====================
 
-The use case needs ``pypowsybl.sensitivity.run_adjoint``, which only exists in a development build of pypowsybl
-(1.17.0.dev1, a ``cp311`` wheel), hence a Python 3.11 environment:
+The use case needs ``pypowsybl.sensitivity.run_adjoint``, available from pypowsybl 1.17.0, and the notebook also uses
+pandapower and the two converter packages, which are installed from their repositories:
 
 .. code-block:: bash
 
     # from the root of the repository
-    uv venv --python 3.11 .venv-webinar
-    uv pip install --python .venv-webinar/bin/python -e ".[viz]" ipykernel nbconvert pandapower \
-        /path/to/pypowsybl-1.17.0.dev1-cp311-cp311-linux_x86_64.whl
-    uv pip install --python .venv-webinar/bin/python --no-deps \
-        "pypowsybl-to-energnn @ git+https://github.com/energnn/pypowsybl-to-energnn@element-classes" \
-        "pandapower-to-energnn @ git+https://github.com/energnn/pandapower-to-energnn@feature/ac-load-flow-converter"
+    uv venv .venv-webinar
+    uv pip install --python .venv-webinar/bin/python -e ".[viz]" ipykernel nbconvert pandapower "pypowsybl>=1.17.0" \
+        "pypowsybl-to-energnn @ git+https://github.com/energnn/pypowsybl-to-energnn" \
+        "pandapower-to-energnn @ git+https://github.com/energnn/pandapower-to-energnn"
 
-(``--no-deps`` because these branches pin ``energnn`` themselves.) Then run the notebook with that kernel, or
-execute it from the command line:
+Then run the notebook with that kernel, or execute it from the command line:
 
 .. code-block:: bash
 
     cd docs/presentations/2026-11-18-webinar
-    JAX_PLATFORMS=cpu ../../../.venv-webinar/bin/python -m nbconvert --to notebook --execute --inplace hands_on_overview.ipynb
+    JAX_PLATFORMS=cpu ../../../.venv-webinar/bin/python -m nbconvert --to notebook --execute --inplace \
+        --ExecutePreprocessor.kernel_name=python3 hands_on_overview.ipynb
 
 The whole notebook runs in about five minutes on CPU.
 
