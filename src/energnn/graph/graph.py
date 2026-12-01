@@ -6,14 +6,16 @@
 
 from __future__ import annotations
 
+import json
 import pickle as pkl
 import warnings
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from jax.tree_util import register_pytree_node_class
 
-from energnn.graph.backend import Backend, NumpyBackend
+from energnn.graph.backend import PRESERVE_DTYPE, Backend, NumpyBackend
 from energnn.graph.formatting import format_graph
 from energnn.graph.hyper_edge_set import (
     HyperEdgeSet,
