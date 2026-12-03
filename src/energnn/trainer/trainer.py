@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import sys
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 import flatdict
 import jax
@@ -64,6 +65,23 @@ def _gradient_norms(gradient_pytree) -> dict[str, jax.Array]:
         "grad_norm_2": jnp.sqrt(sum((jnp.sum(jnp.square(leaf)) for leaf in abs_leaves), start=zero)),
         "grad_norm_inf": jnp.max(jnp.stack([zero] + [jnp.max(leaf) for leaf in abs_leaves])),
     }
+
+
+def _variables(state: nnx.State) -> list[nnx.Variable]:
+    """``Variable`` objects of a state, leaving out its plain arrays (constants of the graph)."""
+    return [leaf for leaf in nnx.to_flat_state(state).leaves if isinstance(leaf, nnx.Variable)]
+
+
+def _raw_values(states: tuple[nnx.State, ...]) -> list[list[jax.Array]]:
+    """Values of the ``Variable`` objects of each state."""
+    return [[variable.get_raw_value() for variable in _variables(state)] for state in states]
+
+
+def _write_back(targets: list[list[nnx.Variable]], values: list[list[jax.Array]]) -> None:
+    """Write the values returned by a compiled call into the live ``Variable`` objects, as ``nnx.jit`` does: no hooks."""
+    for variables, state_values in zip(targets, values, strict=True):
+        for variable, value in zip(variables, state_values, strict=True):
+            variable.set_raw_value(value)
 
 
 def _progress_bar(iterable, **kwargs) -> tqdm:
@@ -128,13 +146,10 @@ class Trainer:
         self.best_score: float = float("nan")
         self.profile = profile
 
-        # Cache JIT-compiled wrappers to avoid NNX re-tracing overhead each step.
-        # `step_with_metrics` is static because downstream code branches on its concrete value.
-        self._jit_forward_vjp = nnx.jit(self._forward_vjp, static_argnames=("step_with_metrics",))
-        # The vjp residuals are not donated: XLA can only alias a donated input to an output of
-        # the same shape, and most residuals (context arrays, masks) match none, which triggers a
-        # "Some donated buffers were not usable" warning at compile time for no measurable gain.
-        self._jit_backward_update = nnx.jit(self._backward_update, static_argnames=("step_with_metrics",))
+        # Built at the first training step, see `_build_training_step`.
+        self._training_step_fns: tuple[Callable[..., Any], Callable[..., Any]] | None = None
+        # True until the first training step and after each evaluation: the next training step sets train mode.
+        self._needs_train_mode = True
         self._jit_eval_forward = nnx.jit(self._eval_forward)
 
     @staticmethod
@@ -180,6 +195,57 @@ class Trainer:
         optimizer.update(model, grads_params)
         nnx.update(model, rest_updated)
         return metrics
+
+    def _build_training_step(self) -> tuple[Callable[..., Any], Callable[..., Any]]:
+        """Split the model and optimizer once, and compile the two halves of the training step over their states.
+
+        Passing the model and optimizer to ``nnx.jit`` traverses their graphs at every call, and so does ``nnx.split``:
+        with sub-modules for every hyper-edge class, these traversals kept the GPU idle for a large share of each step.
+        The split states hold the live ``Variable`` objects, so each step reads their current values (also after
+        ``load_checkpoint``, which updates them in place), and the new values are written back into them, which keeps
+        the model and optimizer current for evaluation and checkpointing. Call it in train mode: the compiled step
+        keeps the structure of the model at this point.
+
+        :return: The forward with its VJP, and the backward with the optimizer update, of the training step.
+        """
+        forward, backward = self._forward_vjp, self._backward_update  # not through `self`: no reference cycle
+        graphdef, params, rest = nnx.split(self.model, nnx.Param, ...)  # type: ignore
+        opt_graphdef, opt_state = nnx.split(self.optimizer)
+        model_variables = [_variables(state) for state in (params, rest)]
+        all_variables = model_variables + [_variables(opt_state)]
+
+        # `step_with_metrics` is static because downstream code branches on its concrete value.
+        @functools.partial(jax.jit, static_argnames=("step_with_metrics",))
+        def jit_forward_vjp(params, rest, jax_context, step_with_metrics):
+            # The model state is returned first and written back, as `nnx.jit` does with its graph-node arguments. With
+            # the outputs alone, XLA placed the buffers differently and the same scatter kernels ran up to 40% slower on
+            # GPU; discarding the returned state instead of writing it back caused illegal memory accesses on GPU.
+            return _raw_values((params, rest)), forward(graphdef, params, rest, jax_context, step_with_metrics)
+
+        # The vjp residuals are not donated: XLA can only alias a donated input to an output of
+        # the same shape, and most residuals (context arrays, masks) match none, which triggers a
+        # "Some donated buffers were not usable" warning at compile time for no measurable gain.
+        @functools.partial(jax.jit, static_argnames=("step_with_metrics",))
+        def jit_backward_update(params, opt_state, vjp_fn, jax_cotangent, jax_decision, rest_updated, step_with_metrics):
+            model = nnx.merge(graphdef, params, rest_updated)
+            optimizer = nnx.merge(opt_graphdef, opt_state)
+            metrics = backward(optimizer, model, vjp_fn, jax_cotangent, jax_decision, rest_updated, step_with_metrics)
+            _, new_params, new_rest = nnx.split(model, nnx.Param, ...)
+            return _raw_values((new_params, new_rest, nnx.state(optimizer))), metrics
+
+        def forward_vjp(jax_context, step_with_metrics):
+            values, outputs = jit_forward_vjp(params, rest, jax_context, step_with_metrics=step_with_metrics)
+            _write_back(model_variables, values)
+            return outputs
+
+        def backward_update(vjp_fn, jax_cotangent, jax_decision, rest_updated, step_with_metrics):
+            values, metrics = jit_backward_update(
+                params, opt_state, vjp_fn, jax_cotangent, jax_decision, rest_updated, step_with_metrics=step_with_metrics
+            )
+            _write_back(all_variables, values)
+            return values, metrics
+
+        return forward_vjp, backward_update
 
     def _log_stage(self, name: str, value, t_start: float) -> None:
         """In profile mode, wait for `value` and log the elapsed time of a training-step stage."""
@@ -328,6 +394,7 @@ class Trainer:
         :return: Average score obtained on the validation set.
         """
         self.model.eval()  # Set model to eval mode
+        self._needs_train_mode = True
 
         mean_score, metrics = self.eval(val_loader, progress_bar=progress_bar, position=position)
         if math.isnan(self.best_score):
@@ -430,6 +497,12 @@ class Trainer:
         r"""
         Performs a training step to update model parameters.
 
+        The step is compiled at its first call, in train mode, for the model and optimizer as they are then: later
+        changes to their static attributes (such as the mode set by ``model.eval()``), or new objects assigned to
+        ``model`` or ``optimizer``, are not seen (create a new Trainer). Plain arrays held by modules are treated as
+        constants. The model itself is switched to train mode at the first step and at the first step after
+        ``run_evaluation``.
+
         :param problem_batch: A batch of problems for training.
         :param step_with_metrics: Whether this step collects metrics. Components only return metrics on such steps,
             and only if they were built with `return_metrics=True`.
@@ -441,7 +514,12 @@ class Trainer:
         t_step_start = time.perf_counter()
         with TaskLogger(logger, f"Training step {self.train_step}"):
 
-            self.model.train()  # Set model to train mode
+            if self._needs_train_mode:
+                self.model.train()  # Set model to train mode
+                self._needs_train_mode = False
+            if self._training_step_fns is None:
+                self._training_step_fns = self._build_training_step()
+            forward_vjp, backward_update = self._training_step_fns
 
             metrics = {}
             t_start = time.perf_counter()
@@ -451,8 +529,7 @@ class Trainer:
             self._log_stage("get_context", jax_context, t_start)
 
             t_start = time.perf_counter()
-            graphdef, params, rest = nnx.split(self.model, nnx.Param, ...)  # type: ignore
-            jax_decision, rest_updated, vjp_fn = self._jit_forward_vjp(graphdef, params, rest, jax_context, step_with_metrics)
+            jax_decision, rest_updated, vjp_fn = forward_vjp(jax_context, step_with_metrics)
             self._log_stage("forward", jax_decision, t_start)
 
             t_start = time.perf_counter()
@@ -462,16 +539,10 @@ class Trainer:
             self._log_stage("get_gradient", jax_gradient, t_start)
 
             t_start = time.perf_counter()
-            metrics["4_update"] = self._jit_backward_update(
-                self.optimizer,
-                self.model,
-                vjp_fn,
-                jax_gradient,
-                jax_decision,
-                rest_updated,
-                step_with_metrics=step_with_metrics,
+            new_values, metrics["4_update"] = backward_update(
+                vjp_fn, jax_gradient, jax_decision, rest_updated, step_with_metrics
             )
-            self._log_stage("backward_update", nnx.state(self.model), t_start)
+            self._log_stage("backward_update", new_values, t_start)
 
         # Flatten and numpify metrics
         flattened_metrics = flatdict.FlatDict(metrics, delimiter="/")
