@@ -13,15 +13,22 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import orbax.checkpoint as ocp
 import pytest
 from flax import nnx
 
 from energnn.graph import Graph, HyperEdgeSet, JaxBackend
 from energnn.model import GNN, IdentityEncoder
+from energnn.model.ready_to_use import ReadyRecurrentEquivariantGNN
 from energnn.problem import ProblemBatch
 from energnn.problem.example import LinearSystemProblemLoader
 from energnn.trainer import Trainer
 from energnn.trainer.trainer import _cast_cotangent_to_primal_dtype, _gradient_norms
+
+# Metrics settings of consecutive training steps, alternating as in real training, which collects metrics every few steps.
+STEPS_WITH_AND_WITHOUT_METRICS = (False, True, False, True, False)
+# Adam keeps an optimizer state and moves every parameter from the first step, so a stale value changes the states compared.
+ADAM = optax.adam(1e-2)
 
 
 class IdentityNormalizer(nnx.Module):
@@ -358,6 +365,18 @@ class TestJitCaching:
     def model(self, loader: LinearSystemProblemLoader) -> GNN:
         return create_tiny_model(loader.context_structure)
 
+    @pytest.fixture
+    def normalized_model(self, loader: LinearSystemProblemLoader) -> GNN:
+        """A small ready-to-use model with a T-digest normalizer, whose update counters show which mode a step ran in."""
+        return ReadyRecurrentEquivariantGNN(
+            in_structure=loader.context_structure,
+            out_structure=loader.decision_structure,
+            n_breakpoints=4,
+            latent_dimension=4,
+            hidden_sizes=[4],
+            n_steps=2,
+        )
+
     def test_training_step_emits_no_buffer_donation_warning(self, model: GNN, batch: ProblemBatch) -> None:
         """Compiling the training step must not warn about unusable donated buffers (issue #123)."""
         trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-3))
@@ -388,8 +407,9 @@ class TestJitCaching:
         assert all(jnp.all(jnp.isfinite(x)) for x in after)
         assert any(not jnp.allclose(b, a) for b, a in zip(before, after))
 
-    def test_forward_and_backward_traced_once_across_steps(self, model: GNN, batch: ProblemBatch) -> None:
-        """The Python bodies of _forward and _backward_update each run exactly once over repeated steps."""
+    def test_forward_and_backward_traced_once_per_metrics_setting(self, model: GNN, batch: ProblemBatch) -> None:
+        """Over repeated steps alternating with and without metrics, the Python bodies of _forward_vjp and
+        _backward_update each run once per value of step_with_metrics."""
         counts = {"forward": 0, "backward": 0}
         original_forward = Trainer._forward_vjp
         original_backward = Trainer._backward_update
@@ -407,23 +427,14 @@ class TestJitCaching:
             mock.patch.object(Trainer, "_backward_update", staticmethod(counting_backward)),
         ):
             trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-3))
-            for _ in range(5):
-                trainer.training_step(batch, step_with_metrics=False)
+            for step_with_metrics in STEPS_WITH_AND_WITHOUT_METRICS:
+                trainer.training_step(batch, step_with_metrics=step_with_metrics)
 
-        assert counts == {"forward": 1, "backward": 1}
+        n_settings = len(set(STEPS_WITH_AND_WITHOUT_METRICS))
+        assert counts == {"forward": n_settings, "backward": n_settings}
 
-    def test_ready_model_traced_once_across_steps(self, loader: LinearSystemProblemLoader, batch: ProblemBatch) -> None:
+    def test_ready_model_traced_once_across_steps(self, normalized_model: GNN, batch: ProblemBatch) -> None:
         """The full ready-to-use model must not re-trace across steps."""
-        from energnn.model.ready_to_use import ReadyRecurrentEquivariantGNN
-
-        model = ReadyRecurrentEquivariantGNN(
-            in_structure=loader.context_structure,
-            out_structure=loader.decision_structure,
-            n_breakpoints=4,
-            latent_dimension=4,
-            hidden_sizes=[4],
-            n_steps=2,
-        )
         counts = {"forward": 0, "backward": 0}
         original_forward = Trainer._forward_vjp
         original_backward = Trainer._backward_update
@@ -440,33 +451,82 @@ class TestJitCaching:
             mock.patch.object(Trainer, "_forward_vjp", staticmethod(counting_forward)),
             mock.patch.object(Trainer, "_backward_update", staticmethod(counting_backward)),
         ):
-            trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-3))
+            trainer = Trainer(model=normalized_model, gradient_transformation=optax.sgd(1e-3))
             for _ in range(3):
                 trainer.training_step(batch, step_with_metrics=False)
 
         assert counts == {"forward": 1, "backward": 1}
 
-    def test_normalizer_updated_exactly_once_per_training_step(self, loader: LinearSystemProblemLoader) -> None:
+    def test_normalizer_updated_exactly_once_per_training_step(self, normalized_model: GNN, batch: ProblemBatch) -> None:
         """The forward and the backward recomputation must not both commit normalizer state updates."""
-        from energnn.model.ready_to_use import ReadyRecurrentEquivariantGNN
-
-        model = ReadyRecurrentEquivariantGNN(
-            in_structure=loader.context_structure,
-            out_structure=loader.decision_structure,
-            n_breakpoints=4,
-            latent_dimension=4,
-            hidden_sizes=[4],
-            n_steps=2,
-        )
-        trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-3))
-        batch = next(iter(loader))
+        trainer = Trainer(model=normalized_model, gradient_transformation=optax.sgd(1e-3))
         for _ in range(3):
             trainer.training_step(batch, step_with_metrics=False)
 
         checked = 0
-        for _, module in nnx.iter_graph(model):
+        for _, module in nnx.iter_graph(normalized_model):
             if hasattr(module, "train_steps") and hasattr(module, "updates"):
                 assert int(module.train_steps[...][0]) == 3
                 assert int(module.updates[...][0]) == 3
                 checked += 1
         assert checked > 0
+
+    def test_training_step_after_evaluation_runs_in_train_mode(
+        self, normalized_model: GNN, loader: LinearSystemProblemLoader, batch: ProblemBatch
+    ) -> None:
+        """An evaluation between two steps switches the model to eval mode: the next step must still train the
+        normalizer, and leave the model in train mode."""
+        trainer = Trainer(model=normalized_model, gradient_transformation=optax.sgd(1e-3))
+        trainer.training_step(batch, step_with_metrics=False)
+        trainer.run_evaluation(val_loader=loader, progress_bar=False)
+        trainer.training_step(batch, step_with_metrics=False)
+
+        normalizers = [m for _, m in nnx.iter_graph(normalized_model) if hasattr(m, "train_steps") and hasattr(m, "updates")]
+        assert normalizers
+        assert all(int(m.updates[...][0]) == 2 for m in normalizers)
+        assert not any(m.use_running_average for m in normalizers)
+
+    def test_training_resumes_from_loaded_checkpoint(self, normalized_model: GNN, batch: ProblemBatch, tmp_path) -> None:
+        """Steps write the optimizer state back, and a step after load_checkpoint starts from the restored values."""
+
+        def state() -> list:
+            return [jnp.copy(x) for x in jax.tree.leaves((nnx.state(normalized_model), nnx.state(trainer.optimizer)))]
+
+        trainer = Trainer(model=normalized_model, gradient_transformation=ADAM)
+        manager = ocp.CheckpointManager(directory=tmp_path)
+        trainer.training_step(batch, step_with_metrics=False)
+        trainer.save_checkpoint(checkpoint_manager=manager, score=0.0)
+        manager.wait_until_finished()
+        trainer.training_step(batch, step_with_metrics=False)
+        expected = state()
+        trainer.training_step(batch, step_with_metrics=False)
+        assert int(trainer.optimizer.step[...]) == 3
+
+        trainer.load_checkpoint(checkpoint_manager=manager)
+        trainer.training_step(batch, step_with_metrics=False)
+
+        assert all(jnp.array_equal(a, b) for a, b in zip(expected, state(), strict=True))
+
+    def test_training_steps_match_eager_step_functions(self, normalized_model: GNN, batch: ProblemBatch) -> None:
+        """Training steps, with and without metrics, leave the model and optimizer in the same state as the forward and
+        backward step functions applied eagerly to a copy of the model."""
+        reference_model = nnx.clone(normalized_model)
+        reference_model.train()
+        reference_optimizer = nnx.Optimizer(reference_model, ADAM, wrt=nnx.Param)
+        trainer = Trainer(model=normalized_model, gradient_transformation=ADAM)
+
+        for step_with_metrics in STEPS_WITH_AND_WITHOUT_METRICS:
+            trainer.training_step(batch, step_with_metrics=step_with_metrics)
+
+            graphdef, params, rest = nnx.split(reference_model, nnx.Param, ...)
+            context, _ = batch.get_context(step_with_metrics=step_with_metrics, step=trainer.train_step)
+            decision, rest_updated, vjp_fn = Trainer._forward_vjp(graphdef, params, rest, context, step_with_metrics)
+            cotangent, _ = batch.get_gradient(decision=decision, step_with_metrics=step_with_metrics, step=trainer.train_step)
+            Trainer._backward_update(
+                reference_optimizer, reference_model, vjp_fn, cotangent, decision, rest_updated, step_with_metrics
+            )
+
+        trained = jax.tree.leaves((nnx.state(normalized_model), nnx.state(trainer.optimizer)))
+        expected = jax.tree.leaves((nnx.state(reference_model), nnx.state(reference_optimizer)))
+        for value, reference in zip(trained, expected, strict=True):
+            np.testing.assert_allclose(value, reference, rtol=1e-5, atol=1e-6)
