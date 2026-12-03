@@ -8,7 +8,13 @@ from flax import nnx
 from flax.typing import Dtype
 
 from energnn.graph import GraphStructure
-from energnn.model.coupler import LocalSumMessagePassingFunction, RecurrentCoupler
+from energnn.model.coupler import (
+    LocalSumMessagePassingFunction,
+    MultiHeadQKVMessagePassingFunction,
+    RecurrentCoupler,
+    TransformerCoupler,
+    TransformerLayer,
+)
 from energnn.model.decoder import MLPEquivariantDecoder
 from energnn.model.encoder import MLPEncoder
 from energnn.model.gnn import GNN
@@ -350,4 +356,109 @@ class ExtraLargeRecurrentEquivariantGNN(ReadyRecurrentEquivariantGNN):
             scatter_dtype=scatter_dtype,
             seed=seed,
             return_metrics=return_metrics,
+        )
+
+
+def _identity(x):
+    return x
+
+
+class ReadyTransformerEquivariantGNN(GNN):
+    """
+    Ready-to-use equivariant GNN with a transformer coupler.
+
+    - Normalizer: TDigestNormalizer.
+    - Encoder: MLPEncoder with output of size ``latent_dimension``.
+    - Coupler: TransformerCoupler with ``n_layers`` layers that do not share their weights. In each
+      layer, every address attends to its incident hyper-edges through a softmax-normalized
+      multi-head query-key-value attention, then goes through a feed-forward network of hidden
+      size ``4 * latent_dimension``.
+    - Decoder: MLPEquivariantDecoder.
+
+    :param in_structure: Structure of the input graph.
+    :param out_structure: Structure of the output graph.
+    :param n_breakpoints: Number of breakpoints of the normalizer.
+    :param latent_dimension: Dimension of address latent coordinates, divisible by ``n_heads``.
+    :param hidden_sizes: Hidden sizes of the encoder, attention and decoder MLPs.
+    :param n_layers: Number of transformer layers.
+    :param n_heads: Number of attention heads.
+    :param seed: Seed for RNG streams.
+    :param return_metrics: If True, the normalizer returns feature quantiles as metrics on steps with metrics.
+    """
+
+    def __init__(
+        self,
+        *,
+        in_structure: GraphStructure,
+        out_structure: GraphStructure,
+        n_breakpoints: int,
+        latent_dimension: int,
+        hidden_sizes: list[int],
+        n_layers: int = 3,
+        n_heads: int = 4,
+        seed: int = 0,
+        return_metrics: bool = False,
+    ):
+
+        rngs = nnx.Rngs(seed)
+
+        normalizer = TDigestNormalizer(
+            in_structure=in_structure, n_breakpoints=n_breakpoints, update_limit=1000, return_metrics=return_metrics
+        )
+
+        encoder = MLPEncoder(
+            in_structure=in_structure,
+            hidden_sizes=hidden_sizes,
+            activation=nnx.silu,
+            out_size=latent_dimension,
+            use_bias=True,
+            final_activation=None,
+            rngs=rngs,
+        )
+
+        layers = [
+            TransformerLayer(
+                message_functions=[
+                    MultiHeadQKVMessagePassingFunction(
+                        in_graph_structure=in_structure,
+                        in_array_size=latent_dimension,
+                        hidden_sizes=hidden_sizes,
+                        n_heads=n_heads,
+                        activation=nnx.silu,
+                        out_size=latent_dimension,
+                        use_bias=True,
+                        final_activation=None,
+                        outer_activation=_identity,
+                        use_softmax=True,
+                        encoded_feature_size=latent_dimension,
+                        rngs=rngs,
+                    )
+                ],
+                messages_size=latent_dimension,
+                latent_dimension=latent_dimension,
+                ffn_hidden_sizes=[4 * latent_dimension],
+                activation=nnx.silu,
+                rngs=rngs,
+            )
+            for _ in range(n_layers)
+        ]
+        coupler = TransformerCoupler(layers=layers, rngs=rngs)
+
+        decoder = MLPEquivariantDecoder(
+            in_graph_structure=in_structure,
+            in_array_size=latent_dimension,
+            hidden_sizes=hidden_sizes,
+            activation=nnx.silu,
+            out_structure=out_structure,
+            use_bias=True,
+            final_activation=None,
+            encoded_feature_size=latent_dimension,
+            rngs=rngs,
+        )
+
+        super().__init__(
+            normalizer=normalizer,
+            encoder=encoder,
+            coupler=coupler,
+            decoder=decoder,
         )

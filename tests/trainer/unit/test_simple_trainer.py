@@ -447,3 +447,86 @@ class TestJitCaching:
                 assert int(module.updates[...][0]) == 3
                 checked += 1
         assert checked > 0
+
+
+def _params(model) -> dict:
+    return nnx.to_pure_dict(nnx.state(model, nnx.Param))
+
+
+def test_ema_rejects_invalid_decay():
+    model = create_tiny_model(LinearSystemProblemLoader().context_structure)
+    with pytest.raises(ValueError):
+        Trainer(model=model, gradient_transformation=optax.sgd(1e-3), ema_decay=1.0)
+
+
+def test_ema_disabled_by_default():
+    model = create_tiny_model(LinearSystemProblemLoader().context_structure)
+    trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-3))
+    assert trainer.ema_params is None
+    before = _params(model)
+    with trainer.ema_weights():
+        pass
+    assert jax.tree.all(jax.tree.map(lambda a, b: bool(jnp.all(a == b)), before, _params(model)))
+
+
+def test_ema_tracks_parameters():
+    loader = LinearSystemProblemLoader(seed=0)
+    model = create_tiny_model(loader.context_structure)
+    decay = 0.5
+    trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-1), ema_decay=decay)
+    initial = _params(model)
+    expected = initial
+    for problem_batch in list(iter(loader))[:3]:
+        trainer.training_step(problem_batch, step_with_metrics=False)
+        expected = jax.tree.map(lambda e, p: decay * e + (1 - decay) * p, expected, _params(model))
+
+    raw = _params(model)
+    # The parameters moved, and the average lags behind them.
+    assert not jax.tree.all(jax.tree.map(lambda a, b: bool(jnp.allclose(a, b)), initial, raw))
+    assert not jax.tree.all(jax.tree.map(lambda a, b: bool(jnp.allclose(a, b)), trainer.ema_params, raw))
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, rtol=1e-5), trainer.ema_params, expected)
+
+    # The averaged parameters are in the model inside the context, the raw ones are back after it.
+    with trainer.ema_weights():
+        jax.tree.map(lambda a, b: np.testing.assert_array_equal(a, b), _params(model), trainer.ema_params)
+    jax.tree.map(lambda a, b: np.testing.assert_array_equal(a, b), _params(model), raw)
+
+
+def test_ema_evaluation_uses_averaged_parameters_and_restores_raw_ones():
+    loader = LinearSystemProblemLoader(seed=0)
+    val_loader = LinearSystemProblemLoader(seed=1)
+    model = create_tiny_model(loader.context_structure)
+    trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-1), ema_decay=0.9)
+    for problem_batch in list(iter(loader))[:3]:
+        trainer.training_step(problem_batch, step_with_metrics=False)
+    raw = _params(model)
+
+    score_ema, _ = trainer.eval(val_loader)
+    jax.tree.map(lambda a, b: np.testing.assert_array_equal(a, b), _params(model), raw)
+
+    trainer.ema_params = raw  # an average equal to the raw parameters gives the raw score
+    score_raw, _ = trainer.eval(val_loader)
+    assert score_ema != score_raw
+
+
+def test_ema_checkpoint_round_trip(tmp_path):
+    import orbax.checkpoint as ocp
+
+    loader = LinearSystemProblemLoader(seed=0)
+    model = create_tiny_model(loader.context_structure)
+    trainer = Trainer(model=model, gradient_transformation=optax.sgd(1e-1), ema_decay=0.9)
+    for problem_batch in list(iter(loader))[:2]:
+        trainer.training_step(problem_batch, step_with_metrics=False)
+        trainer.train_step += 1
+    saved_ema = trainer.ema_params
+
+    manager = ocp.CheckpointManager(directory=tmp_path / "ema")
+    trainer.save_checkpoint(checkpoint_manager=manager, score=0.0)
+    manager.wait_until_finished()
+
+    for problem_batch in list(iter(loader))[2:4]:
+        trainer.training_step(problem_batch, step_with_metrics=False)
+    assert not jax.tree.all(jax.tree.map(lambda a, b: bool(jnp.allclose(a, b)), trainer.ema_params, saved_ema))
+
+    trainer.load_checkpoint(manager)
+    jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b), trainer.ema_params, saved_ema)

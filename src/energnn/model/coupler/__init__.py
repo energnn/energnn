@@ -13,6 +13,8 @@ from .message_passing import (
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
     RecurrentCoupler,
+    TransformerCoupler,
+    TransformerLayer,
 )
 
 __all__ = [
@@ -24,4 +26,6 @@ __all__ = [
     "MessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
     "RecurrentCoupler",
+    "TransformerCoupler",
+    "TransformerLayer",
 ]

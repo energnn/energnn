@@ -10,6 +10,7 @@ import logging
 import math
 import sys
 import time
+from contextlib import contextmanager
 from typing import Any, Literal
 
 import flatdict
@@ -113,6 +114,12 @@ class Trainer:
         per-stage timings. Synchronizations prevent asynchronous dispatch, so this slows training
         down and should only be enabled to investigate performance.
     :type profile: bool
+    :param ema_decay: If not None, an exponential moving average of the model parameters is maintained
+        with this decay, :math:`\bar\theta \gets d . \bar\theta + (1 - d) . \theta` after every training step,
+        starting from the initial parameters. Evaluations then use the averaged parameters, and
+        checkpoints store them alongside the raw ones. Non-parameter state (e.g. normalizer statistics)
+        is not averaged.
+    :type ema_decay: float | None
     """
 
     def __init__(
@@ -121,12 +128,20 @@ class Trainer:
         model: GNN,
         gradient_transformation: GradientTransformation,
         profile: bool = False,
+        ema_decay: float | None = None,
     ):
+        if ema_decay is not None and not 0.0 <= ema_decay < 1.0:
+            raise ValueError(f"ema_decay must be in [0, 1), got {ema_decay}")
         self.model: GNN = model
         self.optimizer = nnx.Optimizer(self.model, gradient_transformation, wrt=nnx.Param)
         self.train_step: int = 0
         self.best_score: float = float("nan")
         self.profile = profile
+        self.ema_decay = ema_decay
+        self.ema_params: dict | None = None
+        if ema_decay is not None:
+            self.ema_params = nnx.to_pure_dict(nnx.state(self.model, nnx.Param))
+            self._jit_ema_update = jax.jit(self._ema_update)
 
         # Cache JIT-compiled wrappers to avoid NNX re-tracing overhead each step.
         # `step_with_metrics` is static because downstream code branches on its concrete value.
@@ -180,6 +195,32 @@ class Trainer:
         optimizer.update(model, grads_params)
         nnx.update(model, rest_updated)
         return metrics
+
+    @staticmethod
+    def _ema_update(ema_params: dict, params: dict, decay: float) -> dict:
+        """Moves the averaged parameters towards the current ones."""
+        return jax.tree.map(lambda e, p: decay * e + (1.0 - decay) * p, ema_params, params)
+
+    @contextmanager
+    def ema_weights(self):
+        """Context manager under which the model holds the averaged parameters, if any.
+
+        The raw parameters are restored on exit. Without ``ema_decay``, this is a no-op.
+        """
+        if self.ema_params is None:
+            yield
+            return
+        raw_params = nnx.to_pure_dict(nnx.state(self.model, nnx.Param))
+        self._set_params(self.ema_params)
+        try:
+            yield
+        finally:
+            self._set_params(raw_params)
+
+    def _set_params(self, params: dict) -> None:
+        state = nnx.state(self.model, nnx.Param)
+        nnx.replace_by_pure_dict(state, params)
+        nnx.update(self.model, state)
 
     def _log_stage(self, name: str, value, t_start: float) -> None:
         """In profile mode, wait for `value` and log the elapsed time of a training-step stage."""
@@ -369,6 +410,8 @@ class Trainer:
             "step": self.train_step,
             "score": score,
         }
+        if self.ema_params is not None:
+            checkpoint_data["ema"] = self.ema_params
         checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data))
 
     def load_checkpoint(self, checkpoint_manager: CheckpointManager, step: int | None = None, best: bool = False) -> None:
@@ -386,7 +429,11 @@ class Trainer:
         _, model_state = nnx.split(self.model)
         _, opt_state = nnx.split(self.optimizer)
         abstract_checkpoint_data = {"model": model_state, "optimizer": opt_state, "step": self.train_step, "score": 0.0}
+        if self.ema_params is not None:
+            abstract_checkpoint_data["ema"] = self.ema_params
         restored = checkpoint_manager.restore(step, args=ocp.args.StandardRestore(abstract_checkpoint_data))
+        if self.ema_params is not None:
+            self.ema_params = restored["ema"]
         nnx.update(self.model, restored["model"])
         nnx.update(self.optimizer, restored["optimizer"])
         self.train_step = restored["step"]
@@ -402,12 +449,13 @@ class Trainer:
         """
         score_list, metrics_list = [], []
         pbar = _progress_bar(loader, desc="Validation", unit="batch", leave=True, disable=not progress_bar, position=position)
-        for step, problem_batch in enumerate(pbar):
-            score_batch, metrics_batch = self.eval_step(step, problem_batch)
-            score_list.append(score_batch)
-            metrics_list.append(metrics_batch)
-            if progress_bar:
-                pbar.set_postfix(score=f"{np.nanmean(np.concatenate(score_list)):.4e}")
+        with self.ema_weights():
+            for step, problem_batch in enumerate(pbar):
+                score_batch, metrics_batch = self.eval_step(step, problem_batch)
+                score_list.append(score_batch)
+                metrics_list.append(metrics_batch)
+                if progress_bar:
+                    pbar.set_postfix(score=f"{np.nanmean(np.concatenate(score_list)):.4e}")
 
         mean_score = np.nanmean(np.concatenate(score_list)).astype(float)
 
@@ -472,6 +520,11 @@ class Trainer:
                 step_with_metrics=step_with_metrics,
             )
             self._log_stage("backward_update", nnx.state(self.model), t_start)
+
+            if self.ema_params is not None:
+                self.ema_params = self._jit_ema_update(
+                    self.ema_params, nnx.to_pure_dict(nnx.state(self.model, nnx.Param)), self.ema_decay
+                )
 
         # Flatten and numpify metrics
         flattened_metrics = flatdict.FlatDict(metrics, delimiter="/")
