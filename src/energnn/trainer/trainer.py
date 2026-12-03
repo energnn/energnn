@@ -213,6 +213,7 @@ class Trainer:
         train_loader: ProblemLoader,
         val_loader: ProblemLoader | None = None,
         checkpoint_manager: CheckpointManager | None = None,
+        checkpoint_metadata: dict | None = None,
         n_epochs: int,
         tracker: Tracker | None = None,
         log_period: int | None = None,
@@ -228,6 +229,8 @@ class Trainer:
         :param train_loader: Problem loader used for training.
         :param val_loader: Problem loader used for validation.
         :param checkpoint_manager: Checkpoint manager for saving checkpoints.
+        :param checkpoint_metadata: JSON-serializable dictionary stored with every checkpoint, e.g. the problem
+            settings the model is trained with. :meth:`load_checkpoint` returns it.
         :param n_epochs: Number of training epochs to perform.
         :param tracker: Experiment tracker.
         :param log_period: Number of training iterations between two logs, None for no logs. Logged steps are run
@@ -249,6 +252,7 @@ class Trainer:
                 progress_bar=progress_bar,
                 tracker=tracker,
                 checkpoint_manager=checkpoint_manager,
+                checkpoint_metadata=checkpoint_metadata,
                 optim_mode=optim_mode,
                 position=0,
             )
@@ -284,6 +288,7 @@ class Trainer:
                         progress_bar=progress_bar,
                         tracker=tracker,
                         checkpoint_manager=checkpoint_manager,
+                        checkpoint_metadata=checkpoint_metadata,
                         optim_mode=optim_mode,
                         position=0,
                     )
@@ -299,6 +304,7 @@ class Trainer:
                     progress_bar=progress_bar,
                     tracker=tracker,
                     checkpoint_manager=checkpoint_manager,
+                    checkpoint_metadata=checkpoint_metadata,
                     optim_mode=optim_mode,
                     position=0,
                 )
@@ -314,6 +320,7 @@ class Trainer:
         progress_bar: bool = True,
         tracker: Tracker | None = None,
         checkpoint_manager: CheckpointManager | None = None,
+        checkpoint_metadata: dict | None = None,
         optim_mode: Literal["minimize", "maximize"] = "minimize",
         position: int = 0,
     ) -> float:
@@ -324,6 +331,7 @@ class Trainer:
         :param progress_bar: If true, display a progress bar during evaluation.
         :param tracker: Experiment tracker.
         :param checkpoint_manager: Checkpoint manager for saving checkpoints.
+        :param checkpoint_metadata: JSON-serializable dictionary stored with the checkpoint.
         :param position: Position of the progress bar if shown.
         :return: Average score obtained on the validation set.
         """
@@ -347,15 +355,19 @@ class Trainer:
             )
 
         if checkpoint_manager is not None:
-            self.save_checkpoint(checkpoint_manager=checkpoint_manager, score=mean_score)
+            self.save_checkpoint(checkpoint_manager=checkpoint_manager, score=mean_score, metadata=checkpoint_metadata)
 
         return mean_score
 
-    def save_checkpoint(self, *, checkpoint_manager: CheckpointManager, score: float) -> None:
+    def save_checkpoint(
+        self, *, checkpoint_manager: CheckpointManager, score: float, metadata: dict | None = None
+    ) -> None:
         """Saves the current model and optimizer state as a checkpoint.
 
         :param checkpoint_manager: Checkpoint manager to use for saving the checkpoint.
         :param score: Mean score obtained on the validation set.
+        :param metadata: JSON-serializable dictionary stored with the checkpoint, in its own directory
+            (orbax's ``custom_metadata``). :meth:`load_checkpoint` returns it.
 
         Returns:
             str | None: Local path to the saved checkpoint directory,
@@ -369,14 +381,16 @@ class Trainer:
             "step": self.train_step,
             "score": score,
         }
-        checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data))
+        save_kwargs = {} if metadata is None else {"custom_metadata": dict(metadata)}
+        checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data), **save_kwargs)
 
-    def load_checkpoint(self, checkpoint_manager: CheckpointManager, step: int | None = None, best: bool = False) -> None:
+    def load_checkpoint(self, checkpoint_manager: CheckpointManager, step: int | None = None, best: bool = False) -> dict:
         """Loads a checkpoint from the checkpoint manager.
 
         :param checkpoint_manager: Checkpoint manager to use for loading the checkpoint.
         :param step: Step of the checkpoint to load. If None, load the latest checkpoint.
         :param best: If true, load the best checkpoint.
+        :return: The metadata stored with the checkpoint (see :meth:`save_checkpoint`), empty if there is none.
         """
         if best:
             step = checkpoint_manager.best_step()
@@ -390,6 +404,7 @@ class Trainer:
         nnx.update(self.model, restored["model"])
         nnx.update(self.optimizer, restored["optimizer"])
         self.train_step = restored["step"]
+        return dict(checkpoint_manager.metadata(step).custom_metadata or {})
 
     def eval(self, loader: ProblemLoader, progress_bar: bool = False, position: int = 0) -> tuple[float, dict]:
         """
