@@ -77,6 +77,15 @@ def test_each_pass_yields_the_batches_of_one_pass_of_the_loader():
         assert list(loader) == list(expected)
 
 
+def test_next_without_iter_starts_a_pass():
+    """As with a loader that is its own iterator, next() on a new loader starts a pass, which then ends as usual."""
+    loader = PrefetchLoader(ItemLoader([0, 1, 2]), size=2)
+
+    assert [next(loader) for _ in range(3)] == [0, 1, 2]
+    with pytest.raises(StopIteration):
+        next(loader)
+
+
 def test_an_error_of_the_loader_is_raised_in_place_of_its_batch():
     loader = PrefetchLoader(ItemLoader([0, 1, 2, ValueError("cannot build batch 3"), 4]), size=2)
 
