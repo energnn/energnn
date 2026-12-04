@@ -119,14 +119,42 @@ def test_close_ends_the_pass_and_its_thread():
 
 
 def test_training_on_prefetched_batches_gives_the_same_model():
-    """Prefetching changes when batches are built, not what is learned: training ends in the same state, bit for bit."""
+    """Prefetching changes when batches are built, not what is learned: training ends in the same state, bit for bit.
+    Validation runs during each epoch, while the background thread builds the next training batches."""
 
     def trained_state(prefetch: bool) -> list[jax.Array]:
-        loader = LinearSystemProblemLoader(dataset_size=8, batch_size=2)
+        loader = LinearSystemProblemLoader(seed=0, dataset_size=8, batch_size=2)
+        val_loader = LinearSystemProblemLoader(seed=1, dataset_size=4, batch_size=2)
         model = TinyRecurrentEquivariantGNN(in_structure=loader.context_structure, out_structure=loader.decision_structure)
         trainer = Trainer(model=model, gradient_transformation=optax.adam(1e-2))
-        trainer.train(train_loader=PrefetchLoader(loader) if prefetch else loader, n_epochs=2, progress_bar=False)
+        trainer.train(
+            train_loader=PrefetchLoader(loader) if prefetch else loader,
+            val_loader=val_loader,
+            n_epochs=2,
+            eval_period=2,
+            progress_bar=False,
+        )
         return jax.tree.leaves(nnx.state(model))
 
     for value, reference in zip(trained_state(prefetch=True), trained_state(prefetch=False), strict=True):
         np.testing.assert_array_equal(value, reference)
+
+
+@pytest.mark.parametrize("loop", ["train", "eval"])
+def test_an_error_in_a_step_stops_the_background_thread(loop: str):
+    """The trainer stops the background thread before the error leaves it: otherwise the thread would go on taking
+    batches from the wrapped loader, and steal them from the next pass over that loader."""
+    source = LinearSystemProblemLoader(dataset_size=20, batch_size=2)
+    batches = list(source)
+    loader = PrefetchLoader(ItemLoader(batches[:2] + [None] + batches[3:]), size=2)  # no step can use the third batch
+    model = TinyRecurrentEquivariantGNN(in_structure=source.context_structure, out_structure=source.decision_structure)
+    trainer = Trainer(model=model, gradient_transformation=optax.adam(1e-2))
+    threads_before = prefetch_threads()
+
+    with pytest.raises(AttributeError):
+        if loop == "train":
+            trainer.train(train_loader=loader, n_epochs=1, progress_bar=False)
+        else:
+            trainer.eval(loader)
+
+    assert not prefetch_threads() - threads_before

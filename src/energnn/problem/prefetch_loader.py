@@ -27,11 +27,14 @@ class _Failure:
 class PrefetchLoader(ProblemLoader):
     """Problem loader that builds the next batches of another loader in a background thread.
 
-    In the training loop, the device otherwise waits while each batch is built. With this wrapper, a background thread
+    In the training loop, each step otherwise also pays for building its batch. With this wrapper, a background thread
     iterates the wrapped loader and keeps its next batches ready, so that building a batch overlaps with the training
-    step: each step saves the time spent building its batch, up to the duration of the step. The batches and their
-    order are those of the wrapped loader, and each pass over this loader is one pass over the wrapped loader (one call
-    to its ``__iter__``), so training sees exactly the same data.
+    step. Building overlaps where one of the two threads does not need Python's global lock: while the step waits on
+    the device, as on GPU, or while the loader runs code that releases the lock, such as NumPy or file reading. A step
+    then saves up to the time its batch took to build. A pure-Python loader next to a step that is itself mostly Python
+    work, such as a small model on CPU, saves nothing. The batches and their order are those of the wrapped loader, and
+    each pass over this loader is one pass over the wrapped loader (one call to its ``__iter__``), so training sees
+    exactly the same data.
 
     .. code-block:: python
 
@@ -39,10 +42,14 @@ class PrefetchLoader(ProblemLoader):
 
     The wrapped loader then runs at the same time as the training step, in another thread:
 
-    - it must not share a random number generator with the training loop;
+    - it must not share a random number generator, such as NumPy's global one, with the training loop or with the
+      validation loader;
     - JAX settings made with context managers, such as ``jax.default_device``, do not apply in the background thread;
     - batches built ahead stay in memory, on the device if the wrapped loader puts them there: up to ``size + 1``
       besides the batch in use.
+
+    When a step fails, ``Trainer.train`` and ``Trainer.eval`` stop the background thread before raising the error. A
+    loop of your own that leaves a pass unfinished should call :meth:`close`.
 
     :param loader: Problem loader whose batches are built ahead.
     :param size: Number of built batches waiting to be used. The background thread may hold one more while it waits

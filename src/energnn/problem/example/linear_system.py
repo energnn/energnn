@@ -187,29 +187,30 @@ def _max_lines(n: int) -> int:
     return min(2 * (n - 1), n * (n - 1) // 2)
 
 
-def _draw_n_lines(n: int) -> int:
-    """Draw the number of lines of an ``n``-bus system.
+def _draw_n_lines(n: int, rng=np.random) -> int:
+    """Draw the number of lines of an ``n``-bus system, from ``rng`` (numpy's global generator by default).
 
     ``n - 1`` lines form a spanning tree, so the graph is always connected; the number of
     extra lines follows a ``Binomial(n - 1, 1/2)``, so the mean degree stays around 3 for any
     ``n`` (real power grids sit between 2.7 and 3.2), instead of the previous uniform draw
     up to the complete graph whose density tended to 1/2.
     """
-    return min(n - 1 + int(np.random.binomial(n - 1, 0.5)), _max_lines(n))
+    return min(n - 1 + int(rng.binomial(n - 1, 0.5)), _max_lines(n))
 
 
-def _generate_sparse_linear_system(n, m):
+def _generate_sparse_linear_system(n, m, rng=np.random):
     """Generates sparse matrix B and vectors P and theta such that B theta = P for a DC network.
 
     The graph of ``B`` is always connected: the first ``n - 1`` lines form a random spanning
     path over all buses, the remaining ``m - (n - 1)`` are drawn among the free pairs.
+    Random numbers come from ``rng``, numpy's global generator by default.
     """
     # Ensure connectivity by building a spanning tree first
     B = np.zeros((n, n))
     nodes = np.arange(n)
-    np.random.shuffle(nodes)
+    rng.shuffle(nodes)
     u, v = nodes[:-1], nodes[1:]
-    weights = np.random.rand(n - 1) + 0.5
+    weights = rng.rand(n - 1) + 0.5
     B[u, v] = B[v, u] = -weights
 
     # Add remaining m - (n-1) edges among the still-free upper-triangular pairs
@@ -217,8 +218,8 @@ def _generate_sparse_linear_system(n, m):
     free = np.flatnonzero(B[iu, ju] == 0)
     n_extra = min(m - (n - 1), free.size)
     if n_extra > 0:
-        idx = np.random.choice(free, n_extra, replace=False)
-        weights = np.random.rand(n_extra) + 0.5
+        idx = rng.choice(free, n_extra, replace=False)
+        weights = rng.rand(n_extra) + 0.5
         B[iu[idx], ju[idx]] = B[ju[idx], iu[idx]] = -weights
 
     # B is Laplacian matrix-like (off-diagonal < 0, diagonal = -sum(off-diagonal))
@@ -229,7 +230,7 @@ def _generate_sparse_linear_system(n, m):
     # Let's make it more generic: B theta = P where B is the susceptance matrix.
     np.fill_diagonal(B, -B.sum(axis=1) + 0.1)  # 0.1 for shunt conductance to ground to ensure invertibility
 
-    theta = np.random.randn(n)
+    theta = rng.randn(n)
     P = B @ theta
     return B, P, theta
 
@@ -250,16 +251,19 @@ class LinearSystemProblemGenerator:
         self.context_converter = LinearSystemContextConverter()
         self.oracle_converter = LinearSystemOracleConverter()
 
-        np.random.seed(seed)
+        # A generator of its own: numpy's global one is shared with any other code, such as a validation loader that
+        # reseeds it, or a training loader building batches in another thread. A RandomState draws the same numbers as
+        # the global generator seeded with the same seed.
+        self.rng = np.random.RandomState(seed)
 
     def generate_problem(self, backend: JaxBackend | NumpyBackend | None = None) -> LinearSystemProblem:
         # The converters build graphs on a numpy backend: their shapes vary from one problem to
         # the next, and building them directly in jax would trigger one XLA compilation per new shape.
         if backend is None:
             backend = JaxBackend()
-        n = np.random.randint(2, self.n_max + 1)
-        m = _draw_n_lines(n)
-        B, P, theta = _generate_sparse_linear_system(n, m)
+        n = self.rng.randint(2, self.n_max + 1)
+        m = _draw_n_lines(n, self.rng)
+        B, P, theta = _generate_sparse_linear_system(n, m, self.rng)
 
         context = self.context_converter(B=B, P=P)
         oracle = self.oracle_converter(theta=theta)
@@ -339,7 +343,7 @@ class LinearSystemProblemLoader(ProblemLoader):
 
     def __iter__(self):
         self.current_step = 0
-        np.random.seed(self.seed)
+        self.generator.rng.seed(self.seed)
         return self
 
     def __next__(self) -> LinearSystemProblemBatch:
