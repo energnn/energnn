@@ -23,7 +23,7 @@ jax_context = jax.tree.map(lambda x: x[0], jax_context_batch)
 coordinates = jnp.array(np.random.uniform(size=(10, 7)))
 coordinates_batch = jnp.array(np.random.uniform(size=(4, 10, 7)))
 
-AGGREGATIONS = ["mean", "sum", "max", "min", "attention"]
+AGGREGATIONS = [("mean", None), ("sum", None), ("max", None), ("min", None), ("attention", 2)]
 
 
 def _with_address_mask(non_fictitious_addresses):
@@ -37,7 +37,7 @@ def _with_address_mask(non_fictitious_addresses):
     )
 
 
-def _make_global(aggregation="mean", n_heads=1, out_size=8, seed=0, **kwargs):
+def _make_global(aggregation="mean", n_heads=None, out_size=8, seed=0, **kwargs):
     return GlobalAggregationMessagePassingFunction(
         in_array_size=coordinates.shape[1],
         hidden_sizes=[4],
@@ -49,7 +49,7 @@ def _make_global(aggregation="mean", n_heads=1, out_size=8, seed=0, **kwargs):
     )
 
 
-@pytest.mark.parametrize("aggregation, n_heads", [("mean", 1), ("max", 1), ("attention", 2)])
+@pytest.mark.parametrize("aggregation, n_heads", [("mean", None), ("max", None), ("attention", 2)])
 def test_mlp_out_size(aggregation, n_heads):
     mf = _make_global(aggregation=aggregation, n_heads=n_heads, out_size=8)
     # With attention, the MLP also outputs one score per head.
@@ -57,9 +57,8 @@ def test_mlp_out_size(aggregation, n_heads):
     assert mf.mlp.sequential.layers[-1].out_features == expected
 
 
-@pytest.mark.parametrize("aggregation", AGGREGATIONS)
-def test_forward_shape_and_finite(aggregation):
-    n_heads = 2 if aggregation == "attention" else 1
+@pytest.mark.parametrize("aggregation, n_heads", AGGREGATIONS)
+def test_forward_shape_and_finite(aggregation, n_heads):
     mf = _make_global(aggregation=aggregation, n_heads=n_heads, out_size=8)
     out, info = mf(graph=jax_context, coordinates=coordinates, step_with_metrics=False)
     assert out.shape == (10, 8)
@@ -71,8 +70,9 @@ def test_forward_shape_and_finite(aggregation):
     "kwargs, match",
     [
         ({"aggregation": "median"}, "Unknown aggregation"),
-        ({"aggregation": "mean", "n_heads": 2}, "only used with"),
-        ({"aggregation": "attention", "n_heads": 0}, "at least 1"),
+        ({"aggregation": "attention"}, "positive integer"),
+        ({"aggregation": "attention", "n_heads": 0}, "positive integer"),
+        ({"aggregation": "attention", "n_heads": 2.0}, "positive integer"),
         ({"aggregation": "attention", "n_heads": 3}, "divisible"),
         ({"seed": None}, "Either seed or rngs"),
         ({"rngs": nnx.Rngs(0)}, "Seed must be None"),
@@ -121,10 +121,9 @@ def test_attention_matches_reference():
     np.testing.assert_allclose(np.array(out)[mask], np.broadcast_to(expected, (mask.sum(), out_size)), rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("aggregation", AGGREGATIONS)
-def test_fictitious_addresses_are_ignored(aggregation):
+@pytest.mark.parametrize("aggregation, n_heads", AGGREGATIONS)
+def test_fictitious_addresses_are_ignored(aggregation, n_heads):
     # Changing the coordinates of fictitious addresses does not change the output.
-    n_heads = 2 if aggregation == "attention" else 1
     mf = _make_global(aggregation=aggregation, n_heads=n_heads, out_size=4, seed=1)
     out, _ = mf(graph=jax_context, coordinates=coordinates)
     fictitious = (1.0 - jax_context.non_fictitious_addresses)[:, None]
@@ -133,9 +132,8 @@ def test_fictitious_addresses_are_ignored(aggregation):
     chex.assert_trees_all_close(out, out_noisy, atol=1e-6)
 
 
-@pytest.mark.parametrize("aggregation", AGGREGATIONS)
-def test_permutation_equivariance(aggregation):
-    n_heads = 2 if aggregation == "attention" else 1
+@pytest.mark.parametrize("aggregation, n_heads", AGGREGATIONS)
+def test_permutation_equivariance(aggregation, n_heads):
     mf = _make_global(aggregation=aggregation, n_heads=n_heads, out_size=4, seed=2)
     out, _ = mf(graph=jax_context, coordinates=coordinates)
 
@@ -145,12 +143,11 @@ def test_permutation_equivariance(aggregation):
     chex.assert_trees_all_close(out_permuted, out[perm], atol=1e-5)
 
 
-@pytest.mark.parametrize("aggregation", AGGREGATIONS)
+@pytest.mark.parametrize("aggregation, n_heads", AGGREGATIONS)
 @pytest.mark.parametrize("case", ["large_coordinates", "all_fictitious", "no_address"])
-def test_extreme_inputs_are_finite(aggregation, case):
+def test_extreme_inputs_are_finite(aggregation, n_heads, case):
     # Large coordinates, a graph where every address is fictitious and a graph without addresses
     # give finite outputs and gradients; without non-fictitious address, the output is zero.
-    n_heads = 2 if aggregation == "attention" else 1
     mf = _make_global(aggregation=aggregation, n_heads=n_heads, out_size=4, outer_activation=nnx.identity, seed=0)
     graph, coords = {
         "large_coordinates": (jax_context, coordinates * 1.0e3),
@@ -171,9 +168,8 @@ def test_extreme_inputs_are_finite(aggregation, case):
         chex.assert_trees_all_close(out, jnp.zeros_like(out))
 
 
-@pytest.mark.parametrize("aggregation", AGGREGATIONS)
-def test_vmap_jit_safety(aggregation):
-    n_heads = 2 if aggregation == "attention" else 1
+@pytest.mark.parametrize("aggregation, n_heads", AGGREGATIONS)
+def test_vmap_jit_safety(aggregation, n_heads):
     mf = _make_global(aggregation=aggregation, n_heads=n_heads, out_size=8, seed=1)
 
     def forward(message_function, graph, coords):

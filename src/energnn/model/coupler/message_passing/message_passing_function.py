@@ -681,8 +681,8 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
     :param hidden_sizes: Hidden sizes of the MLP.
     :param aggregation: Aggregation over the addresses, one of ``"mean"``, ``"sum"``, ``"max"``,
         ``"min"`` or ``"attention"``.
-    :param n_heads: Number of attention heads with ``aggregation="attention"``, which ``out_size`` must be
-        divisible by; must be 1 for the other aggregations.
+    :param n_heads: Number of attention heads, required with ``aggregation="attention"``, which ``out_size``
+        must be divisible by; not used by the other aggregations.
     :param activation: Activation function for the MLP.
     :param out_size: Output size per address.
     :param use_bias: Whether to use bias in the MLP.
@@ -699,7 +699,7 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
         in_array_size: int,
         hidden_sizes: list[int],
         aggregation: Aggregation = "mean",
-        n_heads: int = 1,
+        n_heads: int | None = None,
         activation: Activation = nnx.relu,
         out_size: int = 1,
         use_bias: bool = True,
@@ -713,22 +713,23 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
     ):
         if aggregation not in get_args(Aggregation):
             raise ValueError(f"Unknown aggregation '{aggregation}'.")
-        if n_heads < 1:
-            raise ValueError(f"n_heads ({n_heads}) must be at least 1.")
-        if aggregation != "attention" and n_heads != 1:
-            raise ValueError("n_heads is only used with aggregation='attention'.")
-        if out_size % n_heads != 0:
-            raise ValueError(f"out_size ({out_size}) must be divisible by n_heads ({n_heads}).")
+        mlp_out_size = out_size
+        if aggregation == "attention":
+            if not isinstance(n_heads, int) or n_heads < 1:
+                raise ValueError(f"n_heads must be a positive integer with aggregation='attention', got {n_heads}.")
+            if out_size % n_heads != 0:
+                raise ValueError(f"out_size ({out_size}) must be divisible by n_heads ({n_heads}).")
+            # With attention, the MLP outputs n_heads scores before the out_size value channels.
+            mlp_out_size += n_heads
         self.aggregation = aggregation
         self.n_heads = n_heads
         self.out_size = out_size
         self.outer_activation = outer_activation
         self.eps = eps
-        # With attention, the MLP outputs n_heads scores before the out_size value channels.
         self.mlp = _build_address_mlp(
             in_array_size=in_array_size,
             hidden_sizes=hidden_sizes,
-            out_size=out_size + n_heads if aggregation == "attention" else out_size,
+            out_size=mlp_out_size,
             rngs=_resolve_rngs(seed, rngs),
             activation=activation,
             use_bias=use_bias,
@@ -745,6 +746,7 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
 
         # The initial values of the max and min reductions keep them defined on a graph without addresses.
         if self.aggregation == "attention":
+            assert self.n_heads is not None
             value_size = self.out_size // self.n_heads
             score = jnp.where(non_fictitious_mask, mlp_output[:, : self.n_heads], neg_inf)
             value = mlp_output[:, self.n_heads :].reshape(n_addresses, self.n_heads, value_size)
