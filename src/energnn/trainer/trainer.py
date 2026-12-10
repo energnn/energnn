@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import sys
 import time
+from collections.abc import Iterator
 from typing import Any, Literal
 
 import flatdict
@@ -24,7 +26,7 @@ from tqdm import tqdm
 
 from energnn.graph import Graph
 from energnn.model import GNN
-from energnn.problem import ProblemBatch, ProblemLoader
+from energnn.problem import PrefetchLoader, ProblemBatch, ProblemLoader
 from energnn.tracker import Tracker
 from .utils import TaskLogger, get_series_statistics
 
@@ -73,6 +75,19 @@ def _progress_bar(iterable, **kwargs) -> tqdm:
     in dark themes. On stdout the bar is rendered like any other output.
     """
     return tqdm(iterable, file=sys.stdout, **kwargs)
+
+
+@contextlib.contextmanager
+def _stop_prefetching(loader) -> Iterator[None]:
+    """Stops the background thread of a :class:`PrefetchLoader` when the enclosed loop over it ends, even by an error.
+
+    Otherwise, after an error, the thread would go on taking batches from the wrapped loader.
+    """
+    try:
+        yield
+    finally:
+        if isinstance(loader, PrefetchLoader):
+            loader.close()
 
 
 def _setup_ckpt_mngr(checkpoint_manager: CheckpointManager, optim_mode: Literal["minimize", "maximize"]):
@@ -258,37 +273,38 @@ class Trainer:
             pbar = _progress_bar(
                 train_loader, desc=f"Epoch {epoch}/{n_epochs}", leave=True, unit="batch", disable=not progress_bar, position=0
             )
-            for problem_batch in pbar:
+            with _stop_prefetching(train_loader):
+                for problem_batch in pbar:
 
-                # Perform one training step
-                if (log_period is not None) and (self.train_step % log_period == 0) and (tracker is not None):
-                    metrics = self.training_step(problem_batch, step_with_metrics=True)
-                    self._send_tracker_metrics(
-                        tracker,
-                        metrics={"train": metrics},
-                        step=self.train_step,
-                        metric_prefix="train",
-                    )
-                else:
-                    _ = self.training_step(problem_batch, step_with_metrics=False)
+                    # Perform one training step
+                    if (log_period is not None) and (self.train_step % log_period == 0) and (tracker is not None):
+                        metrics = self.training_step(problem_batch, step_with_metrics=True)
+                        self._send_tracker_metrics(
+                            tracker,
+                            metrics={"train": metrics},
+                            step=self.train_step,
+                            metric_prefix="train",
+                        )
+                    else:
+                        _ = self.training_step(problem_batch, step_with_metrics=False)
 
-                # If True, run evaluation
-                if (
-                    (eval_period is not None)
-                    and (self.train_step % eval_period == 0)
-                    and (val_loader is not None)
-                    and (self.train_step > 0)
-                ):
-                    _ = self.run_evaluation(
-                        val_loader=val_loader,
-                        progress_bar=progress_bar,
-                        tracker=tracker,
-                        checkpoint_manager=checkpoint_manager,
-                        optim_mode=optim_mode,
-                        position=0,
-                    )
+                    # If True, run evaluation
+                    if (
+                        (eval_period is not None)
+                        and (self.train_step % eval_period == 0)
+                        and (val_loader is not None)
+                        and (self.train_step > 0)
+                    ):
+                        _ = self.run_evaluation(
+                            val_loader=val_loader,
+                            progress_bar=progress_bar,
+                            tracker=tracker,
+                            checkpoint_manager=checkpoint_manager,
+                            optim_mode=optim_mode,
+                            position=0,
+                        )
 
-                self.train_step += 1
+                    self.train_step += 1
 
             # At the end of each epoch, save latest model and perform an evaluation, unless evaluation was just run.
             if (eval_period is not None) and (self.train_step % eval_period == 0):
@@ -403,12 +419,13 @@ class Trainer:
         """
         score_list, metrics_list = [], []
         pbar = _progress_bar(loader, desc="Validation", unit="batch", leave=True, disable=not progress_bar, position=position)
-        for step, problem_batch in enumerate(pbar):
-            score_batch, metrics_batch = self.eval_step(step, problem_batch)
-            score_list.append(score_batch)
-            metrics_list.append(metrics_batch)
-            if progress_bar:
-                pbar.set_postfix(score=f"{np.nanmean(np.concatenate(score_list)):.4e}")
+        with _stop_prefetching(loader):
+            for step, problem_batch in enumerate(pbar):
+                score_batch, metrics_batch = self.eval_step(step, problem_batch)
+                score_list.append(score_batch)
+                metrics_list.append(metrics_batch)
+                if progress_bar:
+                    pbar.set_postfix(score=f"{np.nanmean(np.concatenate(score_list)):.4e}")
 
         mean_score = np.nanmean(np.concatenate(score_list)).astype(float)
 

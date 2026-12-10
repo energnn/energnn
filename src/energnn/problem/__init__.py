@@ -7,6 +7,7 @@
 from . import example
 from .batch import ProblemBatch
 from .loader import ProblemLoader
+from .prefetch_loader import PrefetchLoader
 from .problem import Problem
 
-__all__ = ["Problem", "ProblemBatch", "ProblemLoader", "example"]
+__all__ = ["PrefetchLoader", "Problem", "ProblemBatch", "ProblemLoader", "example"]
