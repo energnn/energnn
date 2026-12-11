@@ -1,0 +1,271 @@
+name: Fork Sonar
+
+on:
+  workflow_run:
+    workflows: ["Fork build tests"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  sonar:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate the triggering run and pull request
+        id: pr
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const {owner, repo} = context.repo;
+            const repoName = `${owner}/${repo}`.toLowerCase();
+            const headRepo = run.head_repository?.full_name;
+            const {data: workflow} = await github.rest.actions.getWorkflow({
+              owner, repo, workflow_id: 'fork-build-tests.yml'
+            });
+            if (run.workflow_id !== workflow.id || workflow.path !== '.github/workflows/fork-build-tests.yml') {
+              throw new Error('Unexpected triggering workflow');
+            }
+            if (run.run_attempt !== 1 || !headRepo || headRepo.toLowerCase() === repoName ||
+                !/^[0-9a-f]{40}$/.test(run.head_sha)) {
+              throw new Error('Invalid run attempt, fork, or head SHA');
+            }
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100
+            });
+            const matches = prs.filter(pr =>
+              pr.base.repo?.full_name?.toLowerCase() === repoName &&
+              pr.head.repo?.full_name?.toLowerCase() === headRepo.toLowerCase() &&
+              pr.head.ref === run.head_branch &&
+              pr.head.sha === run.head_sha
+            );
+            if (matches.length !== 1) {
+              throw new Error(`Expected exactly one open matching PR; found ${matches.length}`);
+            }
+            const pr = matches[0];
+            if (![pr.head.ref, pr.base.ref].every(ref => /^[A-Za-z0-9._/-]+$/.test(ref))) {
+              throw new Error('Unsupported branch name');
+            }
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              owner, repo, run_id: run.id, per_page: 100
+            });
+            const coverage = artifacts.filter(a => a.name === 'fork-coverage' && !a.expired);
+            if (coverage.length !== 1 || coverage[0].size_in_bytes <= 0 ||
+                coverage[0].size_in_bytes > 20 * 1024 * 1024) {
+              throw new Error('Expected exactly one non-expired coverage artifact of at most 20 MiB');
+            }
+            core.setOutput('number', String(pr.number));
+            core.setOutput('head', pr.head.ref);
+            core.setOutput('base', pr.base.ref);
+            core.setOutput('sha', run.head_sha);
+            core.setOutput('artifact', String(coverage[0].id));
+
+      - name: Checkout trusted Sonar configuration
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout verified PR head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.pr.outputs.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install trusted Sonar configuration
+        env:
+          EXPECTED_SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$EXPECTED_SHA"
+          rm -f -- source/sonar-project.properties
+          cp -- trusted/sonar-project.properties source/sonar-project.properties
+
+      - name: Download triggering run coverage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.pr.outputs.artifact }}
+          API_URL: ${{ github.api_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          curl --fail --silent --show-error --location --max-time 120 \
+            --max-filesize 20971520 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "$API_URL/repos/$REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" \
+            -o "$RUNNER_TEMP/fork-coverage.zip"
+
+      - name: Validate coverage archive and XML
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import stat
+          import zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from xml.parsers import expat
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          archive = temp / 'fork-coverage.zip'
+          checkout = (Path.cwd() / 'source').resolve(strict=True)
+          max_xml = 50 * 1024 * 1024
+          builder = ET.TreeBuilder()
+          parser = expat.ParserCreate()
+          # Text is limited per contiguous segment between element boundaries, not globally.
+          depth = count = text_size = 0
+
+          def start(tag, attrs):
+              global depth, count, text_size
+              depth += 1
+              count += 1
+              text_size = 0
+              if (depth > 64 or count > 100000 or len(attrs) > 64 or
+                      len(tag) > 256 or any(len(k) > 256 or len(v) > 16384 for k, v in attrs.items())):
+                  raise ValueError('XML complexity limit exceeded')
+              builder.start(tag, attrs)
+
+          def end(tag):
+              global depth, text_size
+              builder.end(tag)
+              depth -= 1
+              text_size = 0
+
+          def text(data):
+              global text_size
+              text_size += len(data)
+              if text_size > 1024 * 1024:
+                  raise ValueError('XML text limit exceeded')
+              builder.data(data)
+
+          def doctype(name, system, public, internal):
+              if (name != 'coverage' or system != 'http://cobertura.sourceforge.net/xml/coverage-04.dtd'
+                      or public is not None or internal):
+                  raise ValueError('Unsupported doctype')
+
+          def reject(*args):
+              raise ValueError('XML entities are not permitted')
+
+          parser.StartElementHandler = start
+          parser.EndElementHandler = end
+          parser.CharacterDataHandler = text
+          parser.StartDoctypeDeclHandler = doctype
+          parser.EntityDeclHandler = reject
+          parser.ExternalEntityRefHandler = reject
+          parser.ProcessingInstructionHandler = reject
+          parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+          if archive.stat().st_size > 20 * 1024 * 1024:
+              raise ValueError('Coverage archive exceeds 20 MiB')
+          with zipfile.ZipFile(archive) as z:
+              entries = z.infolist()
+              if len(entries) != 1 or entries[0].filename != 'coverage.xml':
+                  raise ValueError('Archive must contain only coverage.xml')
+              info = entries[0]
+              mode = info.external_attr >> 16
+              if (info.is_dir() or stat.S_ISLNK(mode) or info.flag_bits & 1 or
+                      info.file_size > max_xml or info.file_size == 0):
+                  raise ValueError('Invalid or oversized coverage entry')
+              size = 0
+              with z.open(info) as source:
+                  while chunk := source.read(65536):
+                      size += len(chunk)
+                      if size > max_xml:
+                          raise ValueError('Coverage XML exceeds 50 MiB')
+                      parser.Parse(chunk, False)
+              if size != info.file_size:
+                  raise ValueError('Invalid uncompressed size')
+          parser.Parse(b'', True)
+          root = builder.close()
+          def in_checkout(path):
+              return path.is_relative_to(checkout) and '.git' not in path.relative_to(checkout).parts
+
+          children = {
+              'coverage': {'sources', 'packages'}, 'sources': {'source'},
+              'source': set(), 'packages': {'package'}, 'package': {'classes'},
+              'classes': {'class'}, 'class': {'methods', 'lines'},
+              'methods': {'method'}, 'method': {'lines'}, 'lines': {'line'},
+              'line': {'conditions'}, 'conditions': {'condition'}, 'condition': set(),
+          }
+          for node in root.iter():
+              if node.tag not in children or any(child.tag not in children[node.tag] for child in node):
+                  raise ValueError('Invalid Cobertura structure')
+          if root.tag != 'coverage' or len(root.findall('packages')) != 1 or len(root.findall('sources')) > 1:
+              raise ValueError('Expected a Cobertura coverage document')
+          for package in root.findall('./packages/package'):
+              if len(package.findall('classes')) != 1:
+                  raise ValueError('Invalid package')
+          for cls in root.findall('./packages/package/classes/class'):
+              if len(cls.findall('lines')) != 1 or len(cls.findall('methods')) > 1:
+                  raise ValueError('Invalid class')
+          for method in root.findall('./packages/package/classes/class/methods/method'):
+              if len(method.findall('lines')) != 1:
+                  raise ValueError('Invalid method')
+          for line in root.iter('line'):
+              number, hits = line.get('number', ''), line.get('hits', '')
+              if (not number.isascii() or not number.isdigit() or int(number) < 1 or
+                      not hits.isascii() or not hits.isdigit()):
+                  raise ValueError('Invalid coverage line')
+          sources = root.findall('./sources/source')
+          bases = []
+          for source in sources:
+              value = source.text or ''
+              path = Path(value)
+              if '\\' in value or path.is_absolute() or '..' in path.parts:
+                  raise ValueError('Invalid source path')
+              base = (checkout / path).resolve(strict=True)
+              if not in_checkout(base) or not base.is_dir():
+                  raise ValueError('Source is outside the checkout')
+              source.text = str(base)
+              bases.append(base)
+          if not bases:
+              bases = [checkout]
+          for cls in root.findall('./packages/package/classes/class'):
+              name = cls.get('filename', '')
+              path = Path(name)
+              if not name or '\\' in name or path.is_absolute() or '..' in path.parts:
+                  raise ValueError('Invalid class filename')
+              if not any(in_checkout(candidate := (base / path).resolve())
+                         and candidate.is_file() for base in bases):
+                  raise ValueError('Class file is outside or absent from the checkout')
+          ET.ElementTree(root).write(temp / 'fork-coverage.xml', encoding='utf-8', xml_declaration=True)
+          PY
+
+      - name: Recheck pull request
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          EXPECTED_SHA: ${{ steps.pr.outputs.sha }}
+          EXPECTED_HEAD: ${{ steps.pr.outputs.head }}
+          EXPECTED_BASE: ${{ steps.pr.outputs.base }}
+        with:
+          script: |
+            const {data: pr} = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(process.env.PR_NUMBER)
+            });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.EXPECTED_SHA ||
+                pr.head.ref !== process.env.EXPECTED_HEAD || pr.base.ref !== process.env.EXPECTED_BASE ||
+                pr.head.repo?.full_name?.toLowerCase() !== context.payload.workflow_run.head_repository.full_name.toLowerCase()) {
+              throw new Error('Pull request changed since validation');
+            }
+
+      - name: Sonar analysis
+        uses: SonarSource/sonarqube-scan-action@299e4b793aaa83bf2aba7c9c14bedbb485688ec4 # v7.1.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          projectBaseDir: source
+          args: >-
+            -Dsonar.python.coverage.reportPaths=${{ runner.temp }}/fork-coverage.xml
+            -Dsonar.working.directory=${{ runner.temp }}/sonar-work
+            -Dsonar.pullrequest.key=${{ steps.pr.outputs.number }}
+            -Dsonar.pullrequest.branch=${{ steps.pr.outputs.head }}
+            -Dsonar.pullrequest.base=${{ steps.pr.outputs.base }}

@@ -1,0 +1,42 @@
+name: Fork build tests
+
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Install UV
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Install package
+        run: |
+          uv venv
+          source .venv/bin/activate
+          uv sync --group dev
+
+      - name: Generate coverage report
+        run: |
+          printf '[run]\nrelative_files = True\nsource = .\n' > "$RUNNER_TEMP/coverage.ini"
+          export COVERAGE_RCFILE="$RUNNER_TEMP/coverage.ini"
+          uv run coverage run -m pytest tests
+          uv run coverage xml
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-coverage
+          path: coverage.xml
+          if-no-files-found: error
