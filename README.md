@@ -42,6 +42,9 @@ The graph plots of `energnn.graph.visualization` need plotly, provided by the `v
 pip install energnn[viz]
 ```
 
+> **Note:** the visualization module is experimental and supported on a best-effort basis. It is outside the
+> core scope of energnn, so its API may change or be removed in any minor release without a deprecation cycle.
+
 ## Quick Start
 
 This example shows how to train a small GNN to solve a linear system (DC Power Flow) modeled as a graph.
@@ -71,6 +74,19 @@ for problem_batch in problem_loader:
     decision_batch, _ = model.forward_batch(graph=context_batch)
     break
 ```
+
+## Webinar
+
+EnerGNN was presented in a webinar on 18 November 2026: a hands-on overview of the data format, the problem interface,
+the model library and the training, on a voltage-control use case (the 1354-bus PEGASE network).
+
+- [Recording](https://youtu.be/g6Ub_gZYslQ?t=40) of the webinar (YouTube).
+- [Slides](https://energnn.github.io/presentations/2026-11-18-webinar/energnn_webinar.pdf) (PDF).
+- [Notebook](docs/presentations/2026-11-18-webinar/hands_on_overview.ipynb) of the hands-on session.
+
+All three are shown [in the documentation](https://energnn.readthedocs.io/en/latest/presentations/2026-11-18-webinar/index.html),
+which also explains how to run the notebook. The material of the next events will go to the same
+[Presentations](https://energnn.readthedocs.io/en/latest/presentations/index.html) page.
 
 ## Development
 

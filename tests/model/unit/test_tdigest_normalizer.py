@@ -12,6 +12,7 @@ import numpy as np
 
 from energnn.graph import GraphStructure, HyperEdgeSetStructure, Graph, HyperEdgeSet, JaxBackend
 from energnn.model.normalizer.tdigest_normalizer import (
+    JaxTDigest,
     TDigestModule,
     TDigestNormalizer,
 )
@@ -37,6 +38,25 @@ def test_tdigest_module_init():
     assert module.slopes_var.shape == (2, in_size)
     # JaxTDigest internal capacity is 1.5 * max_centroids
     assert module.digest.get_value().centroids.shape == (in_size, 150, 2)
+
+
+def test_jax_tdigest_batch_update_reference_values():
+    """Two batch updates give the reference centroids, for unsorted input with zero-weight rows, an unused centroid
+    slot, and 47 rows to compress (not a multiple of the cluster scan's unroll factor)."""
+    x = jnp.sin(jnp.arange(41, dtype=jnp.float32) * 1.7) * 3.0
+    w = jnp.ones(41, dtype=jnp.float32).at[jnp.array([5, 17, 40])].set(0.0)
+
+    digest = JaxTDigest.empty(max_centroids=4).batch_update(x, w).batch_update(2.0 * x + 1.0, w)
+
+    expected = [
+        [-4.3106513023376465, 10.0],
+        [-1.6270378828048706, 26.0],
+        [1.8716309070587158, 27.0],
+        [5.85124397277832, 12.0],
+        [6.998757362365723, 1.0],
+        [6.998757362365723, 0.0],
+    ]
+    np.testing.assert_allclose(digest.centroids, np.array(expected, dtype=np.float32), rtol=1e-6)
 
 
 def test_tdigest_module_update():
