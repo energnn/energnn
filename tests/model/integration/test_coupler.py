@@ -216,3 +216,50 @@ def test_virtual_address_recurrent_coupler():
     coupler_vmap = nnx.jit(nnx.vmap(f, in_axes=(None, 0), out_axes=0))
 
     coordinates_batch, _ = coupler_vmap(coupler=coupler, graph=context_batch)
+
+
+def test_virtual_address_recurrent_coupler_with_global_aggregation():
+    loader = LinearSystemProblemLoader(seed=0).__iter__()
+    problem_batch = next(loader)
+    context_batch, _ = problem_batch.get_context()
+
+    coupler = VirtualAddressRecurrentCoupler(
+        phi=MLP(in_size=8, hidden_sizes=[], out_size=4, seed=64, final_activation=nnx.tanh),
+        message_functions=[
+            LocalSumMessagePassingFunction(
+                in_graph_structure=loader.context_structure,
+                in_array_size=6,
+                out_size=4,
+                hidden_sizes=[4],
+                activation=nnx.leaky_relu,
+                final_activation=nnx.tanh,
+                outer_activation=nnx.tanh,
+                seed=64,
+            ),
+            GlobalAggregationMessagePassingFunction(
+                in_array_size=6,
+                out_size=4,
+                aggregation="attention",
+                n_heads=2,
+                hidden_sizes=[4],
+                activation=nnx.leaky_relu,
+                final_activation=nnx.tanh,
+                outer_activation=nnx.tanh,
+                seed=64,
+            ),
+        ],
+        n_steps=4,
+        virtual_address_size=2,
+        phi_virtual_address=MLP(in_size=6, hidden_sizes=[], out_size=2, seed=64, final_activation=nnx.tanh),
+        aggregation="attention",
+        n_heads=2,
+        update_virtual_address_first=True,
+        seed=64,
+    )
+
+    def f(coupler, graph):
+        return coupler(graph=graph, step_with_metrics=False)
+
+    coupler_vmap = nnx.jit(nnx.vmap(f, in_axes=(None, 0), out_axes=0))
+
+    coordinates_batch, _ = coupler_vmap(coupler=coupler, graph=context_batch)

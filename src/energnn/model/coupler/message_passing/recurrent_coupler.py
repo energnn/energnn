@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import logging
+from typing import Any, Callable, get_args
 
 import jax
 import jax.numpy as jnp
@@ -12,7 +13,7 @@ from flax import nnx
 
 from energnn.graph import Graph
 from energnn.model.utils import MLP
-from .message_passing_function import MessagePassingFunction
+from .message_passing_function import Aggregation, MessagePassingFunction, _global_aggregate, _resolve_rngs
 from ..coupler import Coupler
 
 logger = logging.getLogger(__name__)
@@ -61,30 +62,34 @@ class RecurrentCoupler(Coupler):
 
     def __call__(self, graph: Graph, step_with_metrics: bool = False) -> tuple[jax.Array, dict]:
 
-        def F(t, coordinates, graph):
-            """Residual function."""
-            messages = []
-            for m in self.message_functions:
-                message, metrics = m(graph=graph, coordinates=coordinates)
-                messages.append(message)
-            messages = jnp.concatenate(messages, axis=-1)
-            return self.phi(messages)
-
         h = jnp.zeros([jnp.shape(graph.non_fictitious_addresses)[0], self.phi.out_size])
 
         dt = 1 / self.n_steps
-        if self.use_scan:
 
-            def step(carry, _):
-                return carry + dt * F(0, carry, graph), None
+        def step(carry, _):
+            return carry + dt * self._residual(carry, graph), None
 
-            step_fn = jax.checkpoint(step) if self.use_remat else step
-            h, _ = jax.lax.scan(step_fn, h, None, length=self.n_steps)
-        else:
-            for _ in range(self.n_steps):
-                h = h + dt * F(0, h, graph)
+        h = self._integrate(step, h)
 
         return h, {}
+
+    def _residual(self, coordinates: jax.Array, graph: Graph) -> jax.Array:
+        """Residual function, which applies the message functions and the outer MLP to the coordinates."""
+        messages = []
+        for m in self.message_functions:
+            message, metrics = m(graph=graph, coordinates=coordinates)
+            messages.append(message)
+        return self.phi(jnp.concatenate(messages, axis=-1))
+
+    def _integrate(self, step: Callable, carry: Any) -> Any:
+        """Applies ``step`` ``n_steps`` times to ``carry``, with :func:`jax.lax.scan` if ``use_scan``."""
+        if self.use_scan:
+            step_fn = jax.checkpoint(step) if self.use_remat else step
+            carry, _ = jax.lax.scan(step_fn, carry, None, length=self.n_steps)
+        else:
+            for _ in range(self.n_steps):
+                carry, _ = step(carry, None)
+        return carry
 
     @staticmethod
     def log_solved():
@@ -92,7 +97,7 @@ class RecurrentCoupler(Coupler):
         logger.info("ODE solved")
 
 
-class VirtualAddressRecurrentCoupler(Coupler):
+class VirtualAddressRecurrentCoupler(RecurrentCoupler):
     r"""
     Recurrent coupler with an additional virtual address that is connected to all the addresses of the graph.
 
@@ -105,7 +110,7 @@ class VirtualAddressRecurrentCoupler(Coupler):
 
     .. math::
         h_v(t+\delta t) = h_v(t) + \delta t \times \phi^v_\theta \left(
-        \frac{1}{\vert \mathcal{A}_x \vert} \sum_{a \in \mathcal{A}_x} h_a(t), h_v(t) \right),
+        \rho_{a \in \mathcal{A}_x} h_a(t), h_v(t) \right),
 
     with the following initial condition:
 
@@ -113,7 +118,19 @@ class VirtualAddressRecurrentCoupler(Coupler):
         \forall a \in \mathcal{A}_x, h_a(t=0) = [0, \dots, 0] \text{ and } h_v(t=0) = [0, \dots, 0],
 
     where :math:`[h, h_v]` denotes the coordinates :math:`h_a` concatenated with :math:`h_v` for every address
-    :math:`a`.
+    :math:`a`, and :math:`\rho` is an aggregation over the non-fictitious addresses: the mean by default, the sum,
+    the element-wise maximum or minimum, or with ``aggregation="attention"`` a softmax-weighted sum per head, whose
+    scores are given by a linear layer applied to each :math:`h_a`.
+
+    Like ``GlobalAggregationMessagePassingFunction``, the virtual address brings information from the whole graph
+    to every address. The difference is that :math:`h_v` is a state of the recurrent system, kept and updated from
+    one step to the next, while the global aggregation has no state and is computed again from the current
+    coordinates at each step. Both can be used together, by adding the global aggregation to ``message_functions``.
+
+    By default both updates use the coordinates of the previous step, so information needs two steps to go from an
+    address to the virtual address and back to the other addresses, which can be limiting with a small ``n_steps``.
+    With ``update_virtual_address_first=True``, the virtual address is updated first and :math:`h_v(t+\delta t)`
+    replaces :math:`h_v(t)` in the update of the addresses, so that it takes one step.
 
     :param phi: Outer MLP :math:`\phi_\theta`.
     :param message_functions: List of message functions :math:`(\psi^i_\theta)_i`. Their input size should be
@@ -126,7 +143,17 @@ class VirtualAddressRecurrentCoupler(Coupler):
         This keeps the compiled program size independent of ``n_steps``.
     :param use_remat: If True (and ``use_scan``), apply :func:`jax.checkpoint` to each scan step,
         so the backward pass only stores the per-step carries instead of all intermediate activations.
-    :raises ValueError: If the input or output size of ``phi_virtual_address`` does not match.
+    :param aggregation: Aggregation :math:`\rho` over the addresses, one of ``"mean"``, ``"sum"``, ``"max"``,
+        ``"min"`` or ``"attention"``.
+    :param n_heads: Number of attention heads, required with ``aggregation="attention"``, which the output size
+        of ``phi`` must be divisible by; not used by the other aggregations.
+    :param update_virtual_address_first: If True, update the virtual address before the addresses.
+    :param eps: Numerical stability term in the mean and softmax denominators.
+    :param seed: Seed for RNG streams for the initialization of the attention scores, only used with
+        ``aggregation="attention"``.
+    :param rngs: RNG streams for the initialization of the attention scores, instead of ``seed``.
+    :raises ValueError: If the input or output size of ``phi_virtual_address`` does not match, or if the
+        aggregation or ``n_heads`` is not valid.
     """
 
     def __init__(
@@ -138,8 +165,14 @@ class VirtualAddressRecurrentCoupler(Coupler):
         phi_virtual_address: MLP,
         use_scan: bool = True,
         use_remat: bool = True,
+        aggregation: Aggregation = "mean",
+        n_heads: int | None = None,
+        update_virtual_address_first: bool = False,
+        eps: float = 1e-9,
+        seed: int | None = None,
+        rngs: nnx.Rngs | None = None,
     ):
-        super().__init__()
+        super().__init__(phi=phi, message_functions=message_functions, n_steps=n_steps, use_scan=use_scan, use_remat=use_remat)
         if phi_virtual_address.in_size != phi.out_size + virtual_address_size:
             raise ValueError(
                 "phi_virtual_address.in_size must equal phi.out_size + virtual_address_size, "
@@ -150,62 +183,56 @@ class VirtualAddressRecurrentCoupler(Coupler):
                 "phi_virtual_address.out_size must equal virtual_address_size, "
                 f"got {phi_virtual_address.out_size} and {virtual_address_size}"
             )
-        self.phi = phi
-        self.message_functions = nnx.List(message_functions)
-        self.n_steps = n_steps
+        if aggregation not in get_args(Aggregation):
+            raise ValueError(f"Unknown aggregation '{aggregation}'.")
+        score: nnx.Linear | None = None
+        if aggregation == "attention":
+            if not isinstance(n_heads, int) or n_heads < 1:
+                raise ValueError(f"n_heads must be a positive integer with aggregation='attention', got {n_heads}.")
+            if phi.out_size % n_heads != 0:
+                raise ValueError(f"phi.out_size ({phi.out_size}) must be divisible by n_heads ({n_heads}).")
+            # With attention, a linear layer gives one score per head from the coordinates of each address.
+            score = nnx.Linear(phi.out_size, n_heads, rngs=_resolve_rngs(seed, rngs))
         self.virtual_address_size = virtual_address_size
         self.phi_virtual_address = phi_virtual_address
-        self.use_scan = use_scan
-        self.use_remat = use_remat
-
-        self.dt = 1 / self.n_steps
+        self.aggregation = aggregation
+        self.n_heads = n_heads
+        self.update_virtual_address_first = update_virtual_address_first
+        self.eps = eps
+        self.score = score
 
     def __call__(self, graph: Graph, step_with_metrics: bool = False) -> tuple[jax.Array, dict]:
+        n_addresses = jnp.shape(graph.non_fictitious_addresses)[0]
+        non_fictitious_mask = jnp.expand_dims(graph.non_fictitious_addresses, -1)
 
-        def F(t, coordinates, graph, virtual_address_coordinates):
-            """Residual function of the addresses."""
-            n_addresses = coordinates.shape[0]
+        def F(coordinates, virtual_address_coordinates):
+            """Residual function of the addresses, which also see the coordinates of the virtual address."""
             broadcast_virtual_address_coordinates = jnp.broadcast_to(
                 virtual_address_coordinates, (n_addresses, self.virtual_address_size)
             )
-            coordinates = jnp.concatenate([coordinates, broadcast_virtual_address_coordinates], axis=-1)
-            messages = []
-            for m in self.message_functions:
-                message, metrics = m(graph=graph, coordinates=coordinates)
-                messages.append(message)
-            messages = jnp.concatenate(messages, axis=-1)
-            return self.phi(messages)
+            return self._residual(jnp.concatenate([coordinates, broadcast_virtual_address_coordinates], axis=-1), graph)
 
-        def F_virtual(t, coordinates, graph, virtual_address_coordinates):
+        def F_virtual(coordinates, virtual_address_coordinates):
             """Residual function of the virtual address."""
-            non_fictitious_mask = jnp.expand_dims(graph.non_fictitious_addresses, -1)
-            n_non_fictitious_addresses = jnp.maximum(jnp.sum(graph.non_fictitious_addresses), 1)
-            mean_coordinates = jnp.sum(coordinates * non_fictitious_mask, axis=0) / n_non_fictitious_addresses
-            return self.phi_virtual_address(jnp.concatenate([mean_coordinates, virtual_address_coordinates], axis=-1))
+            scores = None if self.score is None else self.score(coordinates)
+            aggregated_coordinates = _global_aggregate(
+                coordinates, non_fictitious_mask, self.aggregation, scores=scores, eps=self.eps
+            )
+            return self.phi_virtual_address(jnp.concatenate([aggregated_coordinates, virtual_address_coordinates], axis=-1))
 
         def step(carry, _):
-            # Both updates use the coordinates of the previous step.
             h, h_virtual_address = carry
-            h_next = h + dt * F(0, h, graph, h_virtual_address)
-            h_virtual_address_next = h_virtual_address + dt * F_virtual(0, h, graph, h_virtual_address)
+            h_virtual_address_next = h_virtual_address + dt * F_virtual(h, h_virtual_address)
+            # By default the addresses see the virtual address of the previous step, like in RecurrentCoupler
+            # where all the coordinates are updated from the previous step.
+            h_virtual_address_seen = h_virtual_address_next if self.update_virtual_address_first else h_virtual_address
+            h_next = h + dt * F(h, h_virtual_address_seen)
             return (h_next, h_virtual_address_next), None
 
-        h = jnp.zeros([jnp.shape(graph.non_fictitious_addresses)[0], self.phi.out_size])
+        h = jnp.zeros([n_addresses, self.phi.out_size])
         h_virtual_address = jnp.zeros(self.virtual_address_size)
 
         dt = 1 / self.n_steps
-        if self.use_scan:
-            step_fn = jax.checkpoint(step) if self.use_remat else step
-            (h, _), _ = jax.lax.scan(step_fn, (h, h_virtual_address), None, length=self.n_steps)
-        else:
-            carry = (h, h_virtual_address)
-            for _ in range(self.n_steps):
-                carry, _ = step(carry, None)
-            h, _ = carry
+        h, _ = self._integrate(step, (h, h_virtual_address))
 
         return h, {}
-
-    @staticmethod
-    def log_solved():
-        """Log a message indicating successful ODE solve."""
-        logger.info("ODE solved")
