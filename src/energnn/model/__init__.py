@@ -11,6 +11,7 @@ from .coupler import (
     LocalSumMessagePassingFunction,
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
+    PerformerMessagePassingFunction,
     RecurrentCoupler,
 )
 from .decoder import Decoder, EquivariantDecoder, InvariantDecoder, MLPEquivariantDecoder
@@ -36,6 +37,7 @@ __all__ = [
     "GlobalAggregationMessagePassingFunction",
     "LocalSumMessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
+    "PerformerMessagePassingFunction",
     "MLPEquivariantDecoder",
     "MLP",
     "RecurrentCoupler",
