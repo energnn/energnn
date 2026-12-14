@@ -14,6 +14,7 @@ from .message_passing import (
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
     RecurrentCoupler,
+    VirtualAddressRecurrentCoupler,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "MessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
     "RecurrentCoupler",
+    "VirtualAddressRecurrentCoupler",
 ]
