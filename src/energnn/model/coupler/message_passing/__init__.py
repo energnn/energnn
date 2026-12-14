@@ -11,6 +11,7 @@ from .message_passing_function import (
     LocalSumMessagePassingFunction,
     MessagePassingFunction,
     MultiHeadQKVMessagePassingFunction,
+    PerformerMessagePassingFunction,
 )
 from .node_coupler import NODECoupler
 from .recurrent_coupler import RecurrentCoupler
@@ -23,5 +24,6 @@ __all__ = [
     "IdentityMessagePassingFunction",
     "MessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
+    "PerformerMessagePassingFunction",
     "RecurrentCoupler",
 ]
