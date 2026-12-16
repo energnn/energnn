@@ -255,6 +255,32 @@ def test_save_load_checkpoint(tmp_path):
     trainer.load_checkpoint(checkpoint_manager=m_cp)
     assert trainer.train_step == 42
 
+    
+def test_checkpoint_metadata_round_trip(tmp_path):
+    """The metadata given to train() is stored in every checkpoint's own directory and returned on load."""
+    from orbax.checkpoint import CheckpointManager
+
+    loader = LinearSystemProblemLoader(dataset_size=2, batch_size=2)
+    trainer = Trainer(model=create_tiny_model(loader.context_structure), gradient_transformation=optax.sgd(1e-3))
+    metadata = {"problem": {"weight": 0.5, "levers": {"beta": 2.0}}}
+
+    manager = CheckpointManager(tmp_path / "with")
+    trainer.train(
+        train_loader=loader, val_loader=loader, n_epochs=1, checkpoint_manager=manager,
+        checkpoint_metadata=metadata, progress_bar=False,
+    )
+    step = manager.latest_step()
+    assert (tmp_path / "with" / str(step) / "_CHECKPOINT_METADATA").exists()
+
+    restored = Trainer(model=create_tiny_model(loader.context_structure), gradient_transformation=optax.sgd(1e-3))
+    assert restored.load_checkpoint(CheckpointManager(tmp_path / "with")) == metadata
+    assert restored.train_step == step
+
+    # Without metadata, the checkpoint loads the same and gives none.
+    manager = CheckpointManager(tmp_path / "without")
+    trainer.save_checkpoint(checkpoint_manager=manager, score=0.1)
+    manager.wait_until_finished()
+    assert restored.load_checkpoint(CheckpointManager(tmp_path / "without")) == {}
 
 @pytest.mark.parametrize("optim_mode, best_step", [("minimize", 2), ("maximize", 3)])
 def test_load_best_checkpoint(tmp_path, optim_mode, best_step):
