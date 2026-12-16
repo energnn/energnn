@@ -450,7 +450,8 @@ class Trainer:
         }
         save_kwargs = {} if metadata is None else {"custom_metadata": dict(metadata)}
         # The score is also passed as a metric: it is what the manager's `best_fn` reads to find the best step.
-        checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data), metrics={"score": float(score)}, **save_kwargs)
+        checkpoint_manager.save(self.train_step, args=ocp.args.StandardSave(checkpoint_data),
+                                etrics={"score": float(score)}, **save_kwargs)
 
     def load_checkpoint(self, checkpoint_manager: CheckpointManager, step: int | None = None, best: bool = False) -> dict:
         """Loads a checkpoint from the checkpoint manager.
