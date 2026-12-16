@@ -123,7 +123,9 @@ def _compress_sorted(
             return new_state, new_state[2]
 
         init_state = (jnp.array(0.0, dtype=jnp.float32), jnp.array(0.0, dtype=jnp.float32), 0)
-        _, ids = jax.lax.scan(body, init_state, c_arr)
+        # Each loop iteration of a scan is a separate kernel launch on GPU; unrolling runs 8 steps per launch.
+        # The operations and their order are unchanged, so the cluster ids are identical.
+        _, ids = jax.lax.scan(body, init_state, c_arr, unroll=8)
         return ids
 
     cluster_ids = compute_cluster_ids(sorted_c, total_w)
@@ -140,8 +142,9 @@ def _compress_sorted(
     new_m = jnp.where(
         new_c > 0, new_m_weighted / jnp.maximum(new_c, jnp.array(1e-7, dtype=jnp.float32)), jnp.array(-1e30, dtype=jnp.float32)
     )
-    # Ensure means are strictly non-decreasing (handling potential numerical noise)
-    new_m = jnp.maximum.accumulate(new_m)
+    # Ensure means are strictly non-decreasing (handling potential numerical noise).
+    # lax.cummax is a parallel scan; jnp.maximum.accumulate lowers to a sequential loop.
+    new_m = jax.lax.cummax(new_m)
 
     return jnp.stack([new_m, new_c], axis=-1)
 
