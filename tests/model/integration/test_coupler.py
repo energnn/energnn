@@ -14,7 +14,7 @@ from energnn.model import (
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
     RecurrentCoupler,
-    VirtualAddressRecurrentCoupler,
+    VirtualAddress,
 )
 from energnn.problem.example import LinearSystemProblemLoader
 
@@ -186,12 +186,12 @@ def test_recurrent_coupler_with_global_aggregation():
     coordinates_batch, _ = coupler_vmap(coupler=coupler, graph=context_batch)
 
 
-def test_virtual_address_recurrent_coupler():
+def test_neural_ode_coupler_with_virtual_address():
     loader = LinearSystemProblemLoader(seed=0).__iter__()
     problem_batch = next(loader)
     context_batch, _ = problem_batch.get_context()
 
-    coupler = VirtualAddressRecurrentCoupler(
+    coupler = NODECoupler(
         phi=MLP(in_size=4, hidden_sizes=[], out_size=4, seed=64, final_activation=nnx.tanh),
         message_functions=[
             LocalSumMessagePassingFunction(
@@ -205,9 +205,14 @@ def test_virtual_address_recurrent_coupler():
                 seed=64,
             )
         ],
-        n_steps=4,
-        virtual_address_size=2,
-        phi_virtual_address=MLP(in_size=6, hidden_sizes=[], out_size=2, seed=64, final_activation=nnx.tanh),
+        dt=0.25,
+        stepsize_controller=diffrax.ConstantStepSize(),
+        adjoint=diffrax.RecursiveCheckpointAdjoint(),
+        solver=diffrax.Euler(),
+        max_steps=10,
+        virtual_address=VirtualAddress(
+            phi=MLP(in_size=6, hidden_sizes=[], out_size=2, seed=64, final_activation=nnx.tanh),
+        ),
     )
 
     def f(coupler, graph):
@@ -218,12 +223,12 @@ def test_virtual_address_recurrent_coupler():
     coordinates_batch, _ = coupler_vmap(coupler=coupler, graph=context_batch)
 
 
-def test_virtual_address_recurrent_coupler_with_global_aggregation():
+def test_recurrent_coupler_with_virtual_address_and_global_aggregation():
     loader = LinearSystemProblemLoader(seed=0).__iter__()
     problem_batch = next(loader)
     context_batch, _ = problem_batch.get_context()
 
-    coupler = VirtualAddressRecurrentCoupler(
+    coupler = RecurrentCoupler(
         phi=MLP(in_size=8, hidden_sizes=[], out_size=4, seed=64, final_activation=nnx.tanh),
         message_functions=[
             LocalSumMessagePassingFunction(
@@ -249,12 +254,12 @@ def test_virtual_address_recurrent_coupler_with_global_aggregation():
             ),
         ],
         n_steps=4,
-        virtual_address_size=2,
-        phi_virtual_address=MLP(in_size=6, hidden_sizes=[], out_size=2, seed=64, final_activation=nnx.tanh),
-        aggregation="attention",
-        n_heads=2,
-        update_virtual_address_first=True,
-        seed=64,
+        virtual_address=VirtualAddress(
+            phi=MLP(in_size=6, hidden_sizes=[], out_size=2, seed=64, final_activation=nnx.tanh),
+            aggregation="attention",
+            n_heads=2,
+            seed=64,
+        ),
     )
 
     def f(coupler, graph):
