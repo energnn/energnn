@@ -647,6 +647,39 @@ class MultiHeadQKVMessagePassingFunction(MessagePassingFunction):
 Aggregation = Literal["mean", "sum", "max", "min", "attention"]
 
 
+def _global_aggregate(
+    values: jax.Array,
+    non_fictitious_mask: jax.Array,
+    aggregation: Aggregation,
+    scores: jax.Array | None = None,
+    eps: float = 1e-9,
+) -> jax.Array:
+    """
+    Aggregates the values of shape (n_addresses, size) over the non-fictitious addresses, given by the mask of shape
+    (n_addresses, 1), and returns an array of shape (size,). With ``aggregation="attention"``, the values are weighted
+    per head by the softmax over the addresses of ``scores``, of shape (n_addresses, n_heads), and ``size`` must be
+    divisible by ``n_heads``.
+    """
+    neg_inf = jnp.float32(-1.0e30)
+    # The initial values of the max and min reductions keep them defined on a graph without addresses.
+    if aggregation == "attention":
+        assert scores is not None
+        n_addresses, n_heads = scores.shape
+        size = values.shape[-1]
+        score = jnp.where(non_fictitious_mask, scores, neg_inf)
+        value = values.reshape(n_addresses, n_heads, size // n_heads)
+        weight = jnp.exp(score - jnp.max(score, axis=0, initial=neg_inf)) * non_fictitious_mask
+        value_sum = jnp.sum(weight[:, :, None] * value, axis=0)
+        return (value_sum / (jnp.sum(weight, axis=0)[:, None] + eps)).reshape(size)
+    if aggregation == "max":
+        return jnp.max(jnp.where(non_fictitious_mask, values, neg_inf), axis=0, initial=neg_inf)
+    if aggregation == "min":
+        return jnp.min(jnp.where(non_fictitious_mask, values, -neg_inf), axis=0, initial=-neg_inf)
+    if aggregation == "sum":
+        return jnp.sum(values * non_fictitious_mask, axis=0)
+    return jnp.sum(values * non_fictitious_mask, axis=0) / (jnp.sum(non_fictitious_mask) + eps)
+
+
 class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
     r"""
     Global aggregation message function module for GNN message passing.
@@ -739,28 +772,15 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
         )
 
     def __call__(self, *, graph: Graph, coordinates: jax.Array, step_with_metrics: bool = False) -> tuple[jax.Array, dict]:
-        n_addresses = coordinates.shape[0]
-        neg_inf = jnp.float32(-1.0e30)
         non_fictitious_mask = jnp.expand_dims(graph.non_fictitious_addresses, -1)
         mlp_output = self.mlp(coordinates * non_fictitious_mask)
 
-        # The initial values of the max and min reductions keep them defined on a graph without addresses.
         if self.aggregation == "attention":
             assert self.n_heads is not None
-            value_size = self.out_size // self.n_heads
-            score = jnp.where(non_fictitious_mask, mlp_output[:, : self.n_heads], neg_inf)
-            value = mlp_output[:, self.n_heads :].reshape(n_addresses, self.n_heads, value_size)
-            weight = jnp.exp(score - jnp.max(score, axis=0, initial=neg_inf)) * non_fictitious_mask
-            value_sum = jnp.sum(weight[:, :, None] * value, axis=0)
-            message = (value_sum / (jnp.sum(weight, axis=0)[:, None] + self.eps)).reshape(self.out_size)
-        elif self.aggregation == "max":
-            message = jnp.max(jnp.where(non_fictitious_mask, mlp_output, neg_inf), axis=0, initial=neg_inf)
-        elif self.aggregation == "min":
-            message = jnp.min(jnp.where(non_fictitious_mask, mlp_output, -neg_inf), axis=0, initial=-neg_inf)
-        elif self.aggregation == "sum":
-            message = jnp.sum(mlp_output * non_fictitious_mask, axis=0)
+            scores, values = mlp_output[:, : self.n_heads], mlp_output[:, self.n_heads :]
         else:
-            message = jnp.sum(mlp_output * non_fictitious_mask, axis=0) / (jnp.sum(non_fictitious_mask) + self.eps)
+            scores, values = None, mlp_output
+        message = _global_aggregate(values, non_fictitious_mask, self.aggregation, scores=scores, eps=self.eps)
 
         # Every non-fictitious address receives the same message.
         return self.outer_activation(message * non_fictitious_mask), {}

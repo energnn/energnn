@@ -13,6 +13,7 @@ from .coupler import (
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
     RecurrentCoupler,
+    VirtualAddress,
 )
 from .decoder import Decoder, EquivariantDecoder, InvariantDecoder, MLPEquivariantDecoder
 from .encoder import Encoder, IdentityEncoder, MLPEncoder
@@ -41,4 +42,5 @@ __all__ = [
     "MLPEquivariantDecoder",
     "MLP",
     "RecurrentCoupler",
+    "VirtualAddress",
 ]

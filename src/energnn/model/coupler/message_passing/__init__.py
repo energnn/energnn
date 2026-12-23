@@ -15,6 +15,7 @@ from .message_passing_function import (
 )
 from .node_coupler import NODECoupler
 from .recurrent_coupler import RecurrentCoupler
+from .virtual_address import VirtualAddress
 
 __all__ = [
     "NODECoupler",
@@ -26,4 +27,5 @@ __all__ = [
     "MultiHeadQKVMessagePassingFunction",
     "LinearAttentionMessagePassingFunction",
     "RecurrentCoupler",
+    "VirtualAddress",
 ]
