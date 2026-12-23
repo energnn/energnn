@@ -8,6 +8,7 @@ from .message_passing_function import (
     GATv2MessagePassingFunction,
     GlobalAggregationMessagePassingFunction,
     IdentityMessagePassingFunction,
+    LinearAttentionMessagePassingFunction,
     LocalSumMessagePassingFunction,
     MessagePassingFunction,
     MultiHeadQKVMessagePassingFunction,
@@ -24,6 +25,7 @@ __all__ = [
     "IdentityMessagePassingFunction",
     "MessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
+    "LinearAttentionMessagePassingFunction",
     "RecurrentCoupler",
     "VirtualAddress",
 ]
