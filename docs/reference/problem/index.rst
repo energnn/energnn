@@ -78,3 +78,19 @@ Loader
    ProblemLoader.__len__
    ProblemLoader.context_structure
    ProblemLoader.decision_structure
+
+
+Prefetching
+===========
+
+.. autoclass:: PrefetchLoader
+   :no-members:
+   :show-inheritance:
+
+.. autosummary::
+   :toctree: _autosummary
+   :nosignatures:
+
+   PrefetchLoader.__iter__
+   PrefetchLoader.__next__
+   PrefetchLoader.close
