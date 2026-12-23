@@ -9,11 +9,11 @@ from flax import nnx
 from energnn.model import (
     GATv2MessagePassingFunction,
     GlobalAggregationMessagePassingFunction,
+    LinearAttentionMessagePassingFunction,
     LocalSumMessagePassingFunction,
     MLP,
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
-    PerformerMessagePassingFunction,
     RecurrentCoupler,
 )
 from energnn.problem.example import LinearSystemProblemLoader
@@ -186,7 +186,7 @@ def test_recurrent_coupler_with_global_aggregation():
     coordinates_batch, _ = coupler_vmap(coupler=coupler, graph=context_batch)
 
 
-def test_recurrent_coupler_with_performer():
+def test_recurrent_coupler_with_linear_attention():
     loader = LinearSystemProblemLoader(seed=0).__iter__()
     problem_batch = next(loader)
     context_batch, _ = problem_batch.get_context()
@@ -204,7 +204,7 @@ def test_recurrent_coupler_with_performer():
                 outer_activation=nnx.tanh,
                 seed=64,
             ),
-            PerformerMessagePassingFunction(
+            LinearAttentionMessagePassingFunction(
                 in_array_size=4,
                 out_size=4,
                 n_heads=2,

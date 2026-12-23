@@ -8,10 +8,10 @@ from .coupler import (
     Coupler,
     GATv2MessagePassingFunction,
     GlobalAggregationMessagePassingFunction,
+    LinearAttentionMessagePassingFunction,
     LocalSumMessagePassingFunction,
     MultiHeadQKVMessagePassingFunction,
     NODECoupler,
-    PerformerMessagePassingFunction,
     RecurrentCoupler,
 )
 from .decoder import Decoder, EquivariantDecoder, InvariantDecoder, MLPEquivariantDecoder
@@ -37,7 +37,7 @@ __all__ = [
     "GlobalAggregationMessagePassingFunction",
     "LocalSumMessagePassingFunction",
     "MultiHeadQKVMessagePassingFunction",
-    "PerformerMessagePassingFunction",
+    "LinearAttentionMessagePassingFunction",
     "MLPEquivariantDecoder",
     "MLP",
     "RecurrentCoupler",

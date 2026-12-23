@@ -766,12 +766,12 @@ class GlobalAggregationMessagePassingFunction(MessagePassingFunction):
         return self.outer_activation(message * non_fictitious_mask), {}
 
 
-PerformerAggregation = Literal["mean", "sum"]
+LinearAttentionAggregation = Literal["mean", "sum"]
 
 
-class PerformerMessagePassingFunction(MessagePassingFunction):
+class LinearAttentionMessagePassingFunction(MessagePassingFunction):
     r"""
-    Performer message function module for GNN message passing.
+    Linear attention message function module for GNN message passing.
 
     This module does not use the hyper-edges: a shared MLP produces, for each head, a query,
     a key and a value from the coordinates of each address, and every address attends to all
@@ -832,7 +832,7 @@ class PerformerMessagePassingFunction(MessagePassingFunction):
         self,
         in_array_size: int,
         hidden_sizes: list[int],
-        aggregation: PerformerAggregation = "mean",
+        aggregation: LinearAttentionAggregation = "mean",
         n_heads: int = 1,
         activation: Activation = nnx.relu,
         out_size: int = 1,
@@ -846,7 +846,7 @@ class PerformerMessagePassingFunction(MessagePassingFunction):
         seed: int | None = None,
         rngs: nnx.Rngs | None = None,
     ):
-        if aggregation not in get_args(PerformerAggregation):
+        if aggregation not in get_args(LinearAttentionAggregation):
             raise ValueError(f"Unknown aggregation '{aggregation}'.")
         if n_heads < 1:
             raise ValueError(f"n_heads ({n_heads}) must be at least 1.")
