@@ -116,7 +116,9 @@ class LinearSystemProblemBatch(ProblemBatch):
         # gradient = decision.to_numpy_graph()
         gradient = deepcopy(decision)
         gradient.feature_flat_array = gradient.feature_flat_array - self.oracle.feature_flat_array
-        objective = jnp.nanmean(jnp.square(gradient.feature_flat_array), axis=1)
+        numerator = jnp.sum(jnp.square(gradient.feature_flat_array),axis=1,)
+        denominator = gradient.true_shape.hyper_edge_sets["bus"]
+        objective = numerator / denominator
         return objective.tolist(), {}
 
     def save(self, *, path: str) -> None:

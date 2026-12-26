@@ -4,10 +4,14 @@
 # file, You can obtain one at http://mozilla.org/MPL/2.0/.
 # SPDX-License-Identifier: MPL-2.0
 
+
+from copy import deepcopy
 import numpy as np
 import pytest
 import scipy.sparse
 import scipy.sparse.csgraph
+
+import jax.numpy as jnp
 
 from energnn.graph.backend import NumpyBackend
 from energnn.problem.example import LinearSystemContextConverter, LinearSystemOracleConverter
@@ -112,3 +116,25 @@ def test_problem_batch_pads_lines_to_max_lines():
     line = batch.context.hyper_edge_sets["line"]
     assert line.n_obj == _max_lines(n_max)
     assert batch.context.hyper_edge_sets["bus"].n_obj == n_max
+
+
+def test_problem_batch_score_excludes_padding():
+    n_max = 16
+    generator = LinearSystemProblemGenerator(seed=0, n_max=n_max)
+    batch = generator.generate_problem_batch(batch_size=4)
+
+    oracle, _ = batch.get_oracle()
+    bus_counts = oracle.true_shape.hyper_edge_sets["bus"]
+
+    # Ensure the batch contains padded graphs.
+    assert np.any(bus_counts < n_max)
+
+    # Add an error of 2 to real buses only.
+    decision = deepcopy(oracle)
+    mask = jnp.arange(n_max)[None, :] < bus_counts[:, None]
+    decision.feature_flat_array = oracle.feature_flat_array + 2.0 * mask
+
+    scores, _ = batch.get_score(decision)
+
+    # MSE should be 2² = 4 for every graph.
+    assert np.allclose(scores, 4.0)
